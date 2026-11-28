@@ -3036,6 +3036,644 @@ SELECT object_name, object_type, status
 -- DROP TABLE pr_log_error PURGE;
 --------------------------------------------------------------------------------
 ```
+## Ejercicios propuestos - Módulo 3: Procedimientos y transacciones
+
+### Ejercicio 1 - Traslado de asignatura
+
+**Punto como aparece en el script:**
+
+> Escriba `PR_TRASLADAR(p_id_matricula, p_nueva_asignatura)` que anule la matrícula actual, devuelva el cupo y cree una nueva en la otra asignatura. Si la nueva no tiene cupo, nada debe quedar hecho.
+
+#### Script que lo soluciona
+
+```sql
+CREATE OR REPLACE PROCEDURE pr_trasladar (
+  p_id_matricula      IN pr_matricula.id_matricula%TYPE,
+  p_nueva_asignatura  IN pr_asignatura.id_asignatura%TYPE
+)
+IS
+  v_id_estudiante       pr_matricula.id_estudiante%TYPE;
+  v_asignatura_actual   pr_matricula.id_asignatura%TYPE;
+  v_cupo_nuevo          pr_asignatura.cupo_disponible%TYPE;
+  v_estado_actual       pr_matricula.estado%TYPE;
+BEGIN
+  SAVEPOINT antes_traslado;
+
+  BEGIN
+    SELECT id_estudiante,
+           id_asignatura,
+           estado
+      INTO v_id_estudiante,
+           v_asignatura_actual,
+           v_estado_actual
+      FROM pr_matricula
+     WHERE id_matricula = p_id_matricula
+       FOR UPDATE;
+  EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+      RAISE_APPLICATION_ERROR(
+        -20031,
+        'No existe la matricula ' || p_id_matricula
+      );
+  END;
+
+  IF v_estado_actual <> 'ACTIVA' THEN
+    RAISE_APPLICATION_ERROR(
+      -20032,
+      'Solo puede trasladarse una matricula activa'
+    );
+  END IF;
+
+  IF v_asignatura_actual = p_nueva_asignatura THEN
+    RAISE_APPLICATION_ERROR(
+      -20033,
+      'La matricula ya pertenece a esa asignatura'
+    );
+  END IF;
+
+  BEGIN
+    SELECT cupo_disponible
+      INTO v_cupo_nuevo
+      FROM pr_asignatura
+     WHERE id_asignatura = p_nueva_asignatura
+       FOR UPDATE;
+  EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+      RAISE_APPLICATION_ERROR(
+        -20034,
+        'Asignatura inexistente: ' || p_nueva_asignatura
+      );
+  END;
+
+  IF v_cupo_nuevo <= 0 THEN
+    RAISE_APPLICATION_ERROR(
+      -20035,
+      'La asignatura nueva no tiene cupo'
+    );
+  END IF;
+
+  UPDATE pr_matricula
+     SET estado = 'ANULADA'
+   WHERE id_matricula = p_id_matricula;
+
+  UPDATE pr_asignatura
+     SET cupo_disponible = cupo_disponible + 1
+   WHERE id_asignatura = v_asignatura_actual;
+
+  UPDATE pr_asignatura
+     SET cupo_disponible = cupo_disponible - 1
+   WHERE id_asignatura = p_nueva_asignatura;
+
+  INSERT INTO pr_matricula (
+    id_estudiante,
+    id_asignatura,
+    estado
+  )
+  VALUES (
+    v_id_estudiante,
+    p_nueva_asignatura,
+    'ACTIVA'
+  );
+
+EXCEPTION
+  WHEN OTHERS THEN
+    ROLLBACK TO antes_traslado;
+    RAISE;
+END pr_trasladar;
+/
+SHOW ERRORS
+```
+
+#### Prueba
+
+```sql
+DECLARE
+  v_id_matricula pr_matricula.id_matricula%TYPE;
+BEGIN
+  pr_registrar_matricula(101, 55, v_id_matricula);
+
+  pr_trasladar(v_id_matricula, 56);
+
+  SELECT id_matricula,
+         id_asignatura,
+         estado
+  FROM pr_matricula
+  WHERE id_estudiante = 101
+  ORDER BY id_matricula;
+
+  ROLLBACK;
+END;
+/
+```
+
+Para comprobar una transferencia fallida:
+
+```sql
+DECLARE
+  v_id_matricula pr_matricula.id_matricula%TYPE;
+BEGIN
+  pr_registrar_matricula(101, 55, v_id_matricula);
+
+  BEGIN
+    pr_trasladar(v_id_matricula, 57);
+  EXCEPTION
+    WHEN OTHERS THEN
+      DBMS_OUTPUT.PUT_LINE(SQLERRM);
+  END;
+
+  SELECT id_asignatura,
+         cupo_disponible
+  FROM pr_asignatura
+  WHERE id_asignatura IN (55, 57)
+  ORDER BY id_asignatura;
+
+  ROLLBACK;
+END;
+/
+```
+
+#### Qué hace
+
+Consulta la matrícula actual y bloquea sus filas relacionadas. Comprueba que esté activa y que la asignatura nueva exista y tenga cupo. Después anula la matrícula, devuelve el cupo de la asignatura anterior, consume el cupo de la nueva y crea la matrícula nueva.
+
+Si ocurre un error, `ROLLBACK TO antes_traslado` devuelve las modificaciones realizadas desde el punto de guardado.
+
+#### Cómo lo pensé
+
+El traslado es una operación única formada por varias modificaciones. Si cada una no fuera visible hasta que todas terminen, podría quedar una matrícula anulada sin reemplazo o un cupo cambiado sin la matrícula correspondiente.
+
+Por eso:
+
+- creé primero un `SAVEPOINT`;
+- consulté y bloqueé los datos necesarios;
+- validé las reglas antes de modificar;
+- realicé todas las modificaciones;
+- dejé que `WHEN OTHERS` restaurara únicamente las operaciones realizadas desde el `SAVEPOINT`.
+
+#### Qué aprendí
+
+- Varias instrucciones DML pueden formar una sola unidad lógica.
+- Un `SAVEPOINT` permite deshacer solo una parte de la transacción.
+- `ROLLBACK TO` no finaliza necesariamente toda la transacción.
+- `FOR UPDATE` evita que otra sesión cambie simultáneamente el cupo o la matrícula.
+- Validar antes de escribir reduce el trabajo que debe deshacerse.
+
+### Ejercicio 2 - Parámetro OUT con diagnóstico
+
+**Punto como aparece en el script:**
+
+> Modifique `PR_REGISTRAR_MATRICULA` para que además devuelva `p_resultado` con el texto `'OK'` o la causa del rechazo, sin levantar excepciones.
+
+#### Script que lo soluciona
+
+```sql
+CREATE OR REPLACE PROCEDURE pr_registrar_matricula_con_diagnostico (
+  p_id_estudiante IN pr_estudiante.id_estudiante%TYPE,
+  p_id_asignatura IN pr_asignatura.id_asignatura%TYPE,
+  p_id_matricula OUT pr_matricula.id_matricula%TYPE,
+  p_resultado OUT VARCHAR2
+)
+IS
+  v_activo CHAR(1);
+  v_cupo pr_asignatura.cupo_disponible%TYPE;
+  v_existe NUMBER;
+BEGIN
+  p_id_matricula := NULL;
+  p_resultado := NULL;
+
+  BEGIN
+    SELECT activo
+      INTO v_activo
+      FROM pr_estudiante
+     WHERE id_estudiante = p_id_estudiante;
+  EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+      p_resultado := 'Estudiante inexistente: ' || p_id_estudiante;
+      RETURN;
+  END;
+
+  IF v_activo = 'N' THEN
+    p_resultado := 'Estudiante inactivo: ' || p_id_estudiante;
+    RETURN;
+  END IF;
+
+  SELECT COUNT(*)
+    INTO v_existe
+    FROM pr_matricula
+   WHERE id_estudiante = p_id_estudiante
+     AND id_asignatura = p_id_asignatura
+     AND estado = 'ACTIVA';
+
+  IF v_existe > 0 THEN
+    p_resultado := 'La matricula ya existe y esta activa';
+    RETURN;
+  END IF;
+
+  BEGIN
+    SELECT cupo_disponible
+      INTO v_cupo
+      FROM pr_asignatura
+     WHERE id_asignatura = p_id_asignatura
+       FOR UPDATE;
+  EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+      p_resultado := 'Asignatura inexistente: ' ||
+                     p_id_asignatura;
+      RETURN;
+  END;
+
+  IF v_cupo <= 0 THEN
+    p_resultado := 'Sin cupo en la asignatura ' ||
+                   p_id_asignatura;
+    RETURN;
+  END IF;
+
+  INSERT INTO pr_matricula (
+    id_estudiante,
+    id_asignatura
+  )
+  VALUES (
+    p_id_estudiante,
+    p_id_asignatura
+  )
+  RETURNING id_matricula
+  INTO p_id_matricula;
+
+  UPDATE pr_asignatura
+     SET cupo_disponible = cupo_disponible - 1
+   WHERE id_asignatura = p_id_asignatura;
+
+  p_resultado := 'OK';
+END pr_registrar_matricula_con_diagnostico;
+/
+SHOW ERRORS
+```
+
+#### Ejemplo de prueba con los cuatro casos
+
+```sql
+DECLARE
+  v_id pr_matricula.id_matricula%TYPE;
+  v_resultado VARCHAR2(200);
+BEGIN
+  -- 1. Estudiante inexistente
+  pr_registrar_matricula_con_diagnostico(999, 56, v_id, v_resultado);
+  DBMS_OUTPUT.PUT_LINE(v_resultado);
+
+  -- 2. Estudiante inactivo
+  pr_registrar_matricula_con_diagnostico(103, 56, v_id, v_resultado);
+  DBMS_OUTPUT.PUT_LINE(v_resultado);
+
+  -- 3. Asignatura sin cupo
+  pr_registrar_matricula_con_diagnostico(104, 57, v_id, v_resultado);
+  DBMS_OUTPUT.PUT_LINE(v_resultado);
+
+  -- 4. Registro correcto
+  pr_registrar_matricula_con_diagnostico(104, 56, v_id, v_resultado);
+  DBMS_OUTPUT.PUT_LINE(
+    v_resultado || '; id_matricula=' || NVL(v_id, 0)
+  );
+
+  ROLLBACK;
+END;
+/
+```
+
+#### Qué hace
+
+Ejecuta las validaciones y devuelve `p_resultado` con `OK` o con el motivo del rechazo. Cada error de validación termina con `RETURN`, por lo que no queda ninguna acción pendiente.
+
+#### Cómo lo pensé
+
+Elegí el contrato basado en códigos de retorno y lo documenté como coherente: el procedimiento no debe levantar `RAISE_APPLICATION_ERROR`. Cada devolución controla explícitamente el resultado:
+
+- inicializo las variables de salida;
+- al encontrar un problema, asigno el texto;
+- ejecuto `RETURN`;
+- cuando todas las validaciones pasan, hago las modificaciones y devuelvo `OK`.
+
+#### Qué aprendí
+
+- Un parámetro `OUT` permite comunicar información al llamador.
+- Mezclar excepciones y códigos de retorno puede dificultar saber cuándo una operación fue exitosa.
+- `RETURN` dentro de un procedimiento termina la ejecución actual sin necesidad de lanzar una excepción.
+- Conviene inicializar los parámetros de salida para evitar que conserven valores antiguos.
+
+### Ejercicio 3 - Procedimiento de cierre de período
+
+**Punto como aparece en el script:**
+
+> Escriba `PR_CERRAR_PERIODO` que pase a estado `CERRADA` todas las matrículas activas cuya fecha sea anterior a un parámetro y informe cuántas cambió.
+
+#### Script que lo soluciona
+
+```sql
+CREATE OR REPLACE PROCEDURE pr_cerrar_periodo (
+  p_fecha_corte IN DATE,
+  p_cantidad OUT NUMBER
+)
+IS
+BEGIN
+  p_cantidad := 0;
+
+  UPDATE pr_matricula
+     SET estado = 'CERRADA'
+   WHERE estado = 'ACTIVA'
+     AND fecha < p_fecha_corte;
+
+  p_cantidad := SQL%ROWCOUNT;
+END pr_cerrar_periodo;
+/
+SHOW ERRORS
+```
+
+#### Prueba
+
+```sql
+DECLARE
+  v_cantidad NUMBER;
+BEGIN
+  pr_cerrar_periodo(DATE '2026-01-01', v_cantidad);
+
+  DBMS_OUTPUT.PUT_LINE(
+    'Matriculas cerradas: ' || v_cantidad
+  );
+
+  ROLLBACK;
+END;
+/
+```
+
+#### Qué hace
+
+Actualiza todas las matrículas activas con fecha anterior a la fecha recibida. `SQL%ROWCOUNT` guarda la cantidad de filas afectadas por el último `UPDATE`.
+
+#### Cómo lo pensé
+
+El cierre puede hacerse con una sola operación masiva sobre la tabla. No hace falta recorrer filas ni usar cursores.
+
+Usé `SQL%ROWCOUNT` inmediatamente después del `UPDATE`, porque ese atributo pertenece al cursor implícito generado por la última sentencia DML.
+
+#### Qué aprendí
+
+- Un `UPDATE` masivo puede reemplazar bucles que solo hacen cambios fila por fila.
+- `SQL%ROWCOUNT` indica cuántas filas afectó la última instrucción SQL.
+- Debe consultarse inmediatamente después del `UPDATE`.
+- El procedimiento puede comunicar el resultado mediante un parámetro `OUT`.
+
+### Ejercicio 4 - Auditoría autónoma
+
+**Punto como aparece en el script:**
+
+> Haga que `PR_REGISTRAR_MATRICULA` invoque a `PR_LOG` en cada rechazo. El log debe sobrevivir aunque el llamador haga `ROLLBACK`.
+
+#### Script que lo soluciona
+
+```sql
+CREATE OR REPLACE PROCEDURE pr_log (
+  p_unidad IN VARCHAR2,
+  p_mensaje IN VARCHAR2
+)
+IS
+  PRAGMA AUTONOMOUS_TRANSACTION;
+BEGIN
+  INSERT INTO pr_log_error (
+    fecha,
+    unidad,
+    codigo,
+    mensaje
+  )
+  VALUES (
+    SYSTIMESTAMP,
+    p_unidad,
+    0,
+    p_mensaje
+  );
+
+  COMMIT;
+END pr_log;
+/
+SHOW ERRORS
+```
+
+Modificar el procedimiento anterior agregando el log antes de cada rechazo:
+
+```sql
+CREATE OR REPLACE PROCEDURE pr_registrar_matricula_con_log (
+  p_id_estudiante IN pr_estudiante.id_estudiante%TYPE,
+  p_id_asignatura IN pr_asignatura.id_asignatura%TYPE,
+  p_id_matricula OUT pr_matricula.id_matricula%TYPE
+)
+IS
+  v_activo CHAR(1);
+  v_cupo pr_asignatura.cupo_disponible%TYPE;
+  v_existe NUMBER;
+BEGIN
+  BEGIN
+    SELECT activo
+      INTO v_activo
+      FROM pr_estudiante
+     WHERE id_estudiante = p_id_estudiante;
+  EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+      pr_log(
+        'pr_registrar_matricula',
+        'Estudiante inexistente: ' || p_id_estudiante
+      );
+
+      RAISE_APPLICATION_ERROR(
+        -20011,
+        'Estudiante inexistente: ' || p_id_estudiante
+      );
+  END;
+
+  IF v_activo = 'N' THEN
+    pr_log(
+      'pr_registrar_matricula',
+      'Estudiante inactivo: ' || p_id_estudiante
+    );
+
+    RAISE_APPLICATION_ERROR(
+      -20012,
+      'Estudiante inactivo: ' || p_id_estudiante
+    );
+  END IF;
+
+  SELECT COUNT(*)
+    INTO v_existe
+    FROM pr_matricula
+   WHERE id_estudiante = p_id_estudiante
+     AND id_asignatura = p_id_asignatura
+     AND estado = 'ACTIVA';
+
+  IF v_existe > 0 THEN
+    pr_log(
+      'pr_registrar_matricula',
+      'La matricula ya existe y esta activa'
+    );
+
+    RAISE_APPLICATION_ERROR(
+      -20013,
+      'La matricula ya existe y esta activa'
+    );
+  END IF;
+
+  BEGIN
+    SELECT cupo_disponible
+      INTO v_cupo
+      FROM pr_asignatura
+     WHERE id_asignatura = p_id_asignatura
+       FOR UPDATE;
+  EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+      pr_log(
+        'pr_registrar_matricula',
+        'Asignatura inexistente: ' || p_id_asignatura
+      );
+
+      RAISE_APPLICATION_ERROR(
+        -20014,
+        'Asignatura inexistente: ' || p_id_asignatura
+      );
+  END;
+
+  IF v_cupo <= 0 THEN
+    pr_log(
+      'pr_registrar_matricula',
+      'Sin cupo en la asignatura ' || p_id_asignatura
+    );
+
+    RAISE_APPLICATION_ERROR(
+      -20015,
+      'Sin cupo en la asignatura ' || p_id_asignatura
+    );
+  END IF;
+END pr_registrar_matricula_con_log;
+/
+SHOW ERRORS
+```
+
+#### Prueba
+
+```sql
+DECLARE
+  v_id pr_matricula.id_matricula%TYPE;
+BEGIN
+  pr_registrar_matricula_con_log(103, 56, v_id);
+EXCEPTION
+  WHEN OTHERS THEN
+    ROLLBACK;
+END;
+/
+
+SELECT unidad,
+       mensaje
+FROM pr_log_error
+ORDER BY fecha;
+```
+
+#### Qué hace
+
+`PR_LOG` se declara con `PRAGMA AUTONOMOUS_TRANSACTION`, lo que crea una transacción independiente. El procedimiento principal registra el rechazo antes de ejecutar `RAISE_APPLICATION_ERROR`.
+
+Si después el llamador ejecuta `ROLLBACK`, el log permanece confirmado por su propia transacción.
+
+#### Cómo lo pensé
+
+Primero identifiqué que `ROLLBACK` deshace todas las modificaciones normales de la transacción llamadora. Para que la auditoría sobreviviera, separé el log en una transacción autónoma.
+
+También utilicé el orden:
+
+1. insertar el registro de auditoría;
+2. confirmar dentro de `PR_LOG`;
+3. lanzar la excepción original.
+
+#### Qué aprendí
+
+- `PRAGMA AUTONOMOUS_TRANSACTION` crea una transacción independiente.
+- Un procedimiento autónomo debe hacer `COMMIT` o `ROLLBACK` propio.
+- El log debe insertarse antes de lanzar el error.
+- Las transacciones autónomas son útiles para auditoría, pero deben usarse con cuidado porque pueden confirmar datos aunque falle el proceso principal.
+- No deben reemplazar sin criterio el manejo normal de excepciones.
+
+### Ejercicio 5 - Análisis con confirmación por lotes
+
+**Punto como aparece en el script:**
+
+> El PASO 11 hace `ROLLBACK` al final. Reescriba el proceso para confirmar por lotes y explique qué riesgo aparece si el proceso se interrumpe a la mitad.
+
+#### Ejemplo de procesamiento por lotes
+
+```sql
+DECLARE
+  CURSOR c_matriculas IS
+    SELECT id_matricula
+    FROM pr_matricula
+    WHERE estado = 'ACTIVA';
+
+  v_lote PLS_INTEGER := 100;
+  v_contador PLS_INTEGER := 0;
+BEGIN
+  FOR r IN c_matriculas
+  LOOP
+    UPDATE pr_matricula
+       SET estado = 'CERRADA'
+     WHERE id_matricula = r.id_matricula
+       AND estado = 'ACTIVA';
+
+    v_contador := v_contador + 1;
+
+    IF MOD(v_contador, v_lote) = 0 THEN
+      COMMIT;
+      DBMS_OUTPUT.PUT_LINE(
+        'Confirmadas ' || v_contador || ' matriculas.'
+      );
+    END IF;
+  END LOOP;
+
+  COMMIT;
+END;
+/
+```
+
+#### Qué hace
+
+Cierra las matrículas activas y confirma cada 100 registros. También confirma al final las matrículas que quedan en el último lote incompleto.
+
+#### Cómo lo pensé
+
+Usé lotes para limitar el tamaño de las transacciones y reducir el tiempo que una sesión mantiene bloqueadas las filas. Pero al confirmar varias veces, el proceso puede quedar parcialmente completado si se interrumpe.
+
+#### Riesgo y reanudación
+
+El riesgo es que aparezca un **estado intermedio**: algunas matrículas ya están confirmadas como `CERRADA` y otras todavía están `ACTIVA`.
+
+Para reanudar con seguridad:
+
+1. se debe mantener una tabla o columna que registre qué lote terminó;
+2. el proceso debe volver a seleccionar solo las matrículas aún `ACTIVA`;
+3. el lote puede reanudarse a partir del último identificador confirmado;
+4. la actualización debe ser idempotente, es decir, cerrar otra vez una matrícula ya cerrada no debe cambiar el resultado ni causar doble procesamiento.
+
+Por ejemplo:
+
+```sql
+UPDATE pr_matricula
+   SET estado = 'CERRADA'
+ WHERE estado = 'ACTIVA'
+   AND fecha < DATE '2026-01-01';
+```
+
+Esta consulta solo vuelve a procesar las filas que siguen activas.
+
+#### Qué aprendí
+
+- `COMMIT` por lotes reduce la cantidad de datos bloqueados y el tamaño del rollback.
+- Cada lote confirmado ya no puede deshacerse junto con los lotes posteriores.
+- Una interrupción puede dejar un estado intermedio.
+- Para reanudar un proceso, se necesita persistir el progreso o utilizar criterios que permitan descubrir qué filas ya terminaron.
+- El procesamiento por lotes debe ser idempotente y tener una forma clara de localizar el siguiente lote.
+
 
 ### Módulo 4: Disparadores (triggers)
 
