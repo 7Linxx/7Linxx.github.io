@@ -1,0 +1,252 @@
+---
+title: "Taller SQL Avanzado - Banco Andino"
+author: "Luna Calderón, Samuel Novoa"
+description: "Taller integrador de Bases de Datos 2 sobre el caso Banco Andino en Oracle SQL Developer: transacciones y bloqueos, índices y planes de ejecución, SQL analítico, jerárquico y MERGE, y un reto final de diagnóstico y corrección de transferencias."
+tags: ["bases2", "SQL Avanzado", "Oracle", "Transacciones", "Índices"]
+publishDate: 2026-11-28
+---
+
+## Introducción
+
+En este taller de Bases de Datos 2 retomamos lo visto en Bases de Datos 1 y lo llevamos a un nivel más avanzado, practicando los componentes de SQL con Oracle SQL Developer sobre una Autonomous Database. El caso es **Banco Andino**: una entidad financiera con 20.000 clientes, 30.000 cuentas, 200.000 transferencias y 248.000 movimientos.
+
+El objetivo era reproducir, entender y corregir problemas reales de un sistema transaccional: pérdida de dinero por concurrencia, bloqueos inesperados, consultas lentas por índices mal usados y operaciones que no cuadran. Todo se resolvió únicamente con SQL, sin PL/SQL.
+
+## Enunciado
+
+El taller se trabajó en parejas durante 1 hora y 30 minutos y se dividió en cuatro partes:
+
+- **Parte 1. Transacciones, concurrencia y bloqueos:** actualización perdida, `SELECT ... FOR UPDATE`, bloqueo optimista con columna de versión, `SKIP LOCKED`, llaves foráneas sin índice e interbloqueos. Se hizo con dos conexiones distintas (A y B) y autocommit apagado.
+- **Parte 2. Índices y optimización:** lectura de planes de ejecución, índices compuestos, índices basados en función, índices de cobertura y el costo de mantener índices.
+- **Parte 3. SQL analítico, jerárquico y MERGE:** funciones de ventana, CTE recursiva, `MERGE`, `PIVOT` y `LISTAGG`.
+- **Parte 4. Reto integrador:** un ticket de la Gerencia de Operaciones con tres síntomas (la cuenta de compensación no cuadra, transferencias donde el dinero salió y nunca llegó, y un tablero que tarda casi un minuto). Había que diagnosticar cuatro defectos, corregir la secuencia con SQL, optimizar la consulta del tablero y redactar una recomendación.
+
+## Desarrollo
+
+### Parte 1: Transacciones, concurrencia y bloqueos
+
+**Actualización perdida.** Con la cuenta 1001 en 1.000.000, la conexión A leyó el saldo y escribió `saldo = 700000` (retiro de 300.000), y la conexión B, que había leído el mismo saldo, escribió `saldo = 800000` (débito de 200.000). B esperó a que A confirmara, pero igual sobrescribió el resultado: quedaron 800.000 en lugar de 500.000, sin ningún error ni advertencia. El bloqueo de fila evita que dos escrituras choquen al mismo tiempo, pero no evita que una escritura se base en un dato viejo.
+
+**Defensa pesimista.** Se leyó y bloqueó la fila en una sola operación, y se descontó sobre el valor actual en lugar de un número calculado en memoria:
+
+```sql
+SELECT id_cuenta, saldo FROM cuenta WHERE id_cuenta = 1001 FOR UPDATE;
+UPDATE cuenta SET saldo = saldo - 300000 WHERE id_cuenta = 1001;
+COMMIT;
+```
+
+Esta vez el saldo final fue 500.000. El precio es la concurrencia: en una cuenta de recaudo con cientos de consignaciones por minuto, todas las operaciones harían cola sobre la misma fila.
+
+**Defensa optimista.** Nadie bloquea; el choque se detecta al escribir con una columna `version`:
+
+```sql
+UPDATE cuenta
+   SET saldo = saldo - 300000, version = version + 1
+ WHERE id_cuenta = 1001 AND version = 0;
+```
+
+Como B escribió primero, el UPDATE de A afectó **0 filas**. La aplicación nunca debe interpretar eso como éxito ni reintentar con la misma versión vieja: debe releer, recalcular y reintentar, o avisar al usuario. La pesimista conviene donde la contención es alta y un reintento sería costoso; la optimista, donde los choques son raros, como la edición de datos de un cliente desde un portal.
+
+**SKIP LOCKED.** Dos procesos de compensación tomaron cinco tareas cada uno de la misma cola con `FOR UPDATE SKIP LOCKED` y recibieron tareas distintas, sin esperarse. Con `FOR UPDATE` simple, B se habría quedado congelado; con `NOWAIT`, habría fallado con ORA-00054. Frente a un reparto estático con `MOD(id, 2)`, `SKIP LOCKED` se adapta si un proceso se cae o si aparece un tercero.
+
+**Llave foránea sin índice.** Al insertar una notificación (A) y borrar otra transferencia sin relación (B), el DELETE de B se bloqueó. Sin índice en `NOTIFICACION.ID_TRANSFERENCIA`, Oracle no puede verificar rápido si hay hijos y toma un bloqueo de tabla sobre la tabla hija. Se creó el índice y el bloqueo desapareció. En este esquema, las demás FK sin índice (`cuenta` hacia `cliente`, `catalogo_producto` y `sucursal`) no son un problema real porque en un banco esos registros se inactivan, no se borran.
+
+**Interbloqueo.** Dos transferencias cruzadas (1001 a 1002 y 1002 a 1001) que debitan primero su origen producen un ciclo de espera y Oracle lanza ORA-00060 a una de ellas. Oracle aborta solo la sentencia, no la transacción, así que la aplicación debe hacer ROLLBACK completo antes de reintentar. La regla de diseño es bloquear siempre los recursos compartidos en un orden determinista, por ejemplo la cuenta de menor id primero:
+
+```sql
+SELECT id_cuenta FROM cuenta
+ WHERE id_cuenta IN (:origen, :destino)
+ ORDER BY id_cuenta
+ FOR UPDATE;
+```
+
+### Parte 2: Índices y optimización
+
+- **Informe de la Superintendencia:** la consulta por rango de fechas y estado hacía `TABLE ACCESS FULL` con COST 377 y, aun después de crear `ix_transf_fecha_estado`, el plan no cambió porque el optimizador siguió considerando más barata la lectura completa.
+- **Orden de columnas:** en un índice compuesto, las columnas con predicado de igualdad van primero y las de rango al final. Se compararon `(fecha_transf, estado)` y `(estado, fecha_transf)`; para un informe diario que filtra solo por fecha, el índice con la fecha como primera columna es el único que sirve.
+- **Índice que no se usa:** `WHERE UPPER(nombre) = '...'` no puede usar un índice normal sobre `nombre`, porque la función transforma la columna. Se resolvió con un índice basado en función `(UPPER(nombre))`.
+- **Funciones sobre fechas:** `TRUNC(fecha_transf) = DATE '2026-03-15'` obliga a recorrer el índice completo, mientras que el rango `>= ... AND < ...` usa `INDEX RANGE SCAN`. La regla: nunca aplicar una función a la columna indexada en el `WHERE`.
+- **Cuándo no conviene un índice:** `estado = 'APLICADA'` devuelve el 62 % de la tabla y el optimizador prefiere el full scan; `estado = 'REVERSADA'` es poco frecuente y sí usa el índice. La decisión depende de las estadísticas y del clustering factor.
+- **Índice de cobertura:** al agregar `cuenta_origen` al índice `(fecha_transf, cuenta_origen)` desapareció el `TABLE ACCESS BY INDEX ROWID`, porque el índice ya tenía todo lo que la consulta necesitaba. El límite es el tamaño y el costo de escritura.
+- **Lo que cuesta un índice:** insertar 50.000 transferencias tardó `00:00:02.371` con índices y `00:00:00.437` sin ellos. Cada índice agregado "por si acaso" tiene un costo de escritura permanente que escala con las 12.000 transferencias por hora de la hora pico.
+
+La lista definitiva de índices para `TRANSFERENCIA` y `CLIENTE` fue:
+
+| Índice | Columnas | Justificación |
+| --- | --- | --- |
+| `ix_transf_fecha_estado` | `fecha_transf, estado` | Informe mensual de la Superintendencia y reportes diarios por fecha |
+| `ix_transf_fecha_origen` | `fecha_transf, cuenta_origen` | Cuentas más activas del trimestre sin tocar la tabla |
+| `ix_cliente_nombre_upper` | `UPPER(nombre)` | Búsqueda por nombre de servicio al cliente |
+| `ix_transf_cuenta_destino` | `cuenta_destino` | Segunda FK hacia `CUENTA`, para evitar bloqueos de tabla y cubrir reportes de transferencias recibidas |
+
+### Parte 3: SQL analítico, jerárquico y MERGE
+
+**Ranking dentro de grupos.** Los tres productos que más saldo captan por familia, con el porcentaje sobre la familia completa. El porcentaje se calcula con `RATIO_TO_REPORT` antes de filtrar el top 3, para que sea sobre la familia entera y no sobre el top:
+
+```sql
+WITH captacion AS (
+  SELECT f.id_producto AS id_familia, f.nombre AS familia,
+         p.id_producto, p.nombre AS producto,
+         SUM(c.saldo) AS saldo_captado, COUNT(*) AS cuentas
+    FROM cuenta c
+    JOIN catalogo_producto p ON p.id_producto = c.id_producto
+    JOIN catalogo_producto f ON f.id_producto = p.id_padre
+   WHERE c.estado = 'ACTIVA'
+   GROUP BY f.id_producto, f.nombre, p.id_producto, p.nombre
+),
+calculo AS (
+  SELECT c.*,
+         ROW_NUMBER() OVER (PARTITION BY id_familia ORDER BY saldo_captado DESC) AS puesto,
+         ROUND(100 * RATIO_TO_REPORT(saldo_captado) OVER (PARTITION BY id_familia), 2) AS pct_familia
+    FROM captacion c
+)
+SELECT familia, producto, cuentas, ROUND(saldo_captado) AS saldo_captado, puesto, pct_familia
+  FROM calculo
+ WHERE puesto <= 3
+ ORDER BY familia, puesto;
+```
+
+`ROW_NUMBER` asigna un número único aunque haya empates, `RANK` repite el puesto y salta (1, 1, 3) y `DENSE_RANK` repite sin saltar (1, 1, 2). Para un top 3 de exactamente 3 filas se usa `ROW_NUMBER`.
+
+**Series de tiempo.** Valor transferido por mes en 2026 con acumulado, variación contra el mes anterior (`LAG`) y promedio móvil de tres meses:
+
+```sql
+ROUND(AVG(valor_transferido) OVER (ORDER BY mes
+      ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)) AS prom_movil_3m
+```
+
+La diferencia entre `ROWS` y `RANGE`: `ROWS` cuenta filas físicas, mientras que `RANGE` agrupa las filas que tienen el mismo valor en el `ORDER BY` y les da el mismo acumulado.
+
+**Última transferencia por cliente.** Se comparó una subconsulta correlacionada (versión A) con una función analítica `ROW_NUMBER() ... rn = 1` (versión B). La B lee `TRANSFERENCIA` una sola vez y tiene menor COST. No son totalmente equivalentes: si un cliente tiene dos transferencias exactamente a la misma fecha y hora, la A devuelve ambas y la B solo una.
+
+**Jerarquías.** El catálogo de tres niveles se recorrió con CTE recursiva y con `CONNECT BY`. La CTE es estándar y portable; `CONNECT BY` es propio de Oracle y trae `LEVEL` y `SYS_CONNECT_BY_PATH`. Con la CTE se calculó el saldo captado por línea de negocio propagando la línea desde la raíz hasta cada producto hoja:
+
+```sql
+WITH arbol (id_producto, nombre, id_padre, nivel, id_linea, linea) AS (
+  SELECT id_producto, nombre, id_padre, 1, id_producto, nombre
+    FROM catalogo_producto WHERE id_padre IS NULL
+  UNION ALL
+  SELECT c.id_producto, c.nombre, c.id_padre, a.nivel + 1, a.id_linea, a.linea
+    FROM catalogo_producto c
+    JOIN arbol a ON c.id_padre = a.id_producto
+)
+SELECT a.linea AS linea_negocio,
+       ROUND(SUM(cu.saldo)) AS saldo_total,
+       COUNT(*) AS cuentas_activas
+  FROM cuenta cu
+  JOIN arbol a ON a.id_producto = cu.id_producto
+ WHERE cu.estado = 'ACTIVA'
+ GROUP BY a.linea
+ ORDER BY saldo_total DESC;
+```
+
+**MERGE.** Se aplicaron los ajustes de cierre (intereses y cuotas de manejo) agrupando `AJUSTE_SALDO` dentro del `USING`, porque `MERGE` exige una sola fila de origen por cuenta; si no, Oracle lanza ORA-30926. El modelo usaba `GREATEST(saldo + delta, 0)`, lo cual en un banco "regala" la diferencia cuando la cuota supera el saldo. Se reescribió para no tocar las cuentas cuyo ajuste no se pueda aplicar completo y listarlas aparte:
+
+```sql
+MERGE INTO cuenta c
+USING (SELECT id_cuenta, SUM(delta) AS delta
+         FROM ajuste_saldo GROUP BY id_cuenta) a
+   ON (c.id_cuenta = a.id_cuenta)
+ WHEN MATCHED THEN
+   UPDATE SET c.saldo = c.saldo + a.delta, c.version = c.version + 1
+   WHERE c.saldo + a.delta >= 0;
+
+SELECT c.id_cuenta, c.saldo AS saldo_actual, a.delta,
+       c.saldo + a.delta AS saldo_que_habria_quedado
+  FROM cuenta c
+  JOIN (SELECT id_cuenta, SUM(delta) AS delta
+          FROM ajuste_saldo GROUP BY id_cuenta) a ON a.id_cuenta = c.id_cuenta
+ WHERE c.saldo + a.delta < 0
+ ORDER BY saldo_que_habria_quedado;
+```
+
+**PIVOT y LISTAGG.** El `PIVOT` del modelo no ejecutaba con `ROUND(SUM(valor))` dentro, así que se aplicó `SUM(valor)` dentro del `PIVOT` y el `ROUND` en el `SELECT` externo. Para los clientes en fuga (PREFERENCIAL con más de 120 días sin transferir) se usó una CTE con `MAX(fecha_transf)` por cliente y un `LEFT JOIN` para no perder a los que nunca han transferido.
+
+### Parte 4: Reto integrador
+
+**Diagnóstico.** Los cuatro defectos de la secuencia con la que el core aplicaba la transferencia 950001:
+
+1. **Concurrencia (actualización perdida):** se leía el saldo con `SELECT` y se escribía un número fijo calculado en memoria. Produce el descuadre pequeño pero constante de la cuenta de compensación; con 12.000 transferencias por hora, dos operaciones sobre la misma cuenta en la misma fracción de segundo dejan de ser un caso raro.
+2. **Transaccionalidad:** había un `COMMIT` después de cada paso (cinco transacciones independientes). Si el proceso falla entre el débito y el crédito, el dinero sale y nunca llega al destino, que es el segundo síntoma del ticket. Esto se reprodujo simulando una falla después del débito.
+3. **Defecto silencioso:** ninguna sentencia verificaba cuántas filas afectó. La transferencia se marcaba `APLICADA` aunque un paso no hubiera ocurrido, y por eso el descuadre pasó semanas sin que nadie lo notara.
+4. **Rendimiento:** cinco `COMMIT` por transferencia (cada uno obliga a una escritura sincrónica al redo log) y dos `SELECT` innecesarios para leer saldos. A 12.000 transferencias por hora son 60.000 commits en vez de 12.000.
+
+**Corrección.** La secuencia corregida bloquea ambas cuentas en una sola sentencia y en orden de `id_cuenta`, opera sobre el valor actual, revisa las filas afectadas y confirma una sola vez:
+
+```sql
+-- 1. Bloquear las dos cuentas en orden determinista (evita ORA-00060)
+SELECT id_cuenta, saldo
+  FROM cuenta
+ WHERE id_cuenta IN (1001, 1002)
+ ORDER BY id_cuenta
+   FOR UPDATE;
+
+-- 2. Débito y crédito sobre el valor actual (el CHECK saldo >= 0 impide saldo negativo)
+UPDATE cuenta SET saldo = saldo - 300000 WHERE id_cuenta = 1001;  -- debe afectar 1 fila
+UPDATE cuenta SET saldo = saldo + 300000 WHERE id_cuenta = 1002;  -- debe afectar 1 fila
+
+-- 3. Los dos movimientos contables
+INSERT INTO movimiento (id_movimiento, id_cuenta, id_transferencia, fecha_mov, tipo, valor)
+VALUES (9500001, 1001, 950001, SYSDATE, 'DEBITO', 300000);
+INSERT INTO movimiento (id_movimiento, id_cuenta, id_transferencia, fecha_mov, tipo, valor)
+VALUES (9500002, 1002, 950001, SYSDATE, 'CREDITO', 300000);
+
+-- 4. Cambio de estado condicionado al estado esperado
+UPDATE transferencia SET estado = 'APLICADA'
+ WHERE id_transferencia = 950001 AND estado = 'REGISTRADA';   -- debe afectar 1 fila
+
+-- 5. Un solo COMMIT; si alguna sentencia afectó 0 filas o falló, ROLLBACK
+COMMIT;
+```
+
+Cada punto del enunciado queda cubierto: no se pierde dinero porque se resta sobre el valor actual con las filas bloqueadas, es atómica por el único `COMMIT`, se nota cuando algo no se aplicó al revisar las filas afectadas, el `CHECK` de `CUENTA` impide el saldo negativo y el `ORDER BY` evita el interbloqueo en transferencias cruzadas.
+
+**Optimización del tablero.** La consulta usaba `TO_CHAR(t.fecha_transf, 'YYYY-MM') = '2026-03'`, que aplica una función a la columna y impide usar el índice. Primero se reescribió el predicado a un rango (`>= DATE '2026-03-01' AND < DATE '2026-04-01'`), pero aun así el optimizador no usó `ix_transf_fecha_estado`, porque seguía siendo más costoso que leer la tabla completa. Se creó entonces un índice que incluye las columnas que usa la consulta:
+
+```sql
+CREATE INDEX idx_transf_tablero_comp
+  ON transferencia (fecha_transf, estado, cuenta_origen, valor);
+EXEC DBMS_STATS.GATHER_TABLE_STATS(USER, 'TRANSFERENCIA', cascade => TRUE);
+
+SELECT s.ciudad,
+       COUNT(DISTINCT t.id_transferencia) AS operaciones,
+       ROUND(SUM(t.valor))                AS valor_total,
+       ROUND(AVG(t.valor))                AS ticket
+  FROM transferencia t
+  JOIN cuenta   c ON c.id_cuenta   = t.cuenta_origen
+  JOIN sucursal s ON s.id_sucursal = c.id_sucursal
+ WHERE t.fecha_transf >= DATE '2026-03-01'
+   AND t.fecha_transf <  DATE '2026-04-01'
+   AND t.estado = 'APLICADA'
+ GROUP BY s.ciudad
+ ORDER BY valor_total DESC;
+```
+
+**Recomendación a la Gerencia de Operaciones.** El descuadre no se originó en una sentencia puntual, sino en que aplicar una transferencia se construyó como una serie de pasos independientes y nada verificaba que cada uno hubiera ocurrido. Toda operación que mueva dinero entre cuentas debe ejecutarse en una única transacción atómica, validando las filas afectadas para que un fallo parcial sea una reversión y una alerta, nunca un registro de éxito. Además, el banco no debe depender de que Contraloría descubra el descuadre semanas después: se necesita una conciliación automática frecuente (por ejemplo, comparar cada hora el total debitado con el total acreditado) y revisión de código obligatoria para todo cambio que toque lógica transaccional sobre saldos.
+
+## Resultado
+
+El resultado del taller es el conjunto de scripts y respuestas desarrollados sobre el esquema Banco Andino:
+
+- Reproducción de la actualización perdida, el bloqueo de fila, el bloqueo de tabla por FK sin índice y el interbloqueo ORA-00060, cada uno con su corrección (`FOR UPDATE`, versión optimista, `SKIP LOCKED`, índice en la FK y bloqueo ordenado).
+- Planes de ejecución comparados antes y después de cada índice, con la lista definitiva de índices justificados.
+- Las consultas analíticas, jerárquicas y de `MERGE` de la parte 3 resueltas y ejecutadas.
+- La secuencia de transferencia corregida, la consulta optimizada del tablero y la recomendación para la gerencia.
+
+Las capturas de pantalla, el documento con las respuestas y el video de la sustentación acompañan la entrega del taller.
+
+## Conclusiones
+
+Lo más difícil fue entender que varios de los errores no producen ningún mensaje: la actualización perdida, el `COMMIT` después de cada paso y el estado `APLICADA` sin verificar se ejecutan "bien" y el problema solo aparece en los saldos. También nos costó la optimización del tablero, porque el índice que habíamos creado antes no se usaba aun con el rango de fechas, y tocó pensar en qué columnas necesitaba realmente la consulta.
+
+## Lo que aprendimos sobre SQL avanzado
+
+- Una escritura debe hacerse sobre el valor actual (`saldo = saldo - n`) y no sobre un número leído antes; `FOR UPDATE` bloquea desde la lectura y la columna de versión detecta el choque al escribir.
+- Siempre hay que revisar cuántas filas afectó cada sentencia: 0 filas no es un error para Oracle, pero sí lo es para el negocio.
+- Una transacción debe tener un solo `COMMIT` al final; si algo falla, `ROLLBACK`. Tras un ORA-00060, Oracle solo deshace la sentencia, no la transacción.
+- Para evitar interbloqueos hay que bloquear en un orden determinista, por ejemplo con `ORDER BY id_cuenta FOR UPDATE`.
+- `SKIP LOCKED` reparte una cola de trabajo sin que los procesos se esperen ni tomen la misma tarea, y una FK sin índice puede bloquear toda la tabla hija.
+- Un índice solo se usa si la consulta filtra por sus columnas tal como fueron indexadas: no se aplican funciones a la columna (usar rangos o índices basados en función), en un compuesto va primero la igualdad y después el rango, y el optimizador decide según las estadísticas y el clustering factor.
+- Un índice de cobertura evita ir a la tabla, pero cada índice cuesta en escritura (50.000 inserciones: 2,371 s con índices frente a 0,437 s sin ellos).
+- Las funciones de ventana (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `RATIO_TO_REPORT`, promedios móviles) calculan sin colapsar las filas; `ROWS` y `RANGE` se comportan distinto con empates.
+- Las CTE recursivas y `CONNECT BY` recorren jerarquías, y `MERGE` aplica cambios masivos pero exige una fila de origen por cada fila de destino (ORA-30926).
