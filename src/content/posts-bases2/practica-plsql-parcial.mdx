@@ -1,0 +1,388 @@
+---
+title: "Práctica PL/SQL para el parcial"
+author: "Luna Calderón"
+description: "Práctica de repaso para el parcial de PL/SQL de Bases de Datos 2 en Oracle 19c: sentencias de control (condicionales, ciclos, GOTO y NULL) y una práctica sobre copias de HR con procedimientos, funciones, un trigger INSTEAD OF y las correcciones de los errores que encontré."
+tags: ["bases2", "PL/SQL", "Oracle", "Práctica", "Parcial"]
+publishDate: 2026-11-28
+---
+
+## Introducción
+
+Este post reúne la práctica que hice para estudiar el parcial de PL/SQL de Bases de Datos 2. Está en dos partes: primero un repaso de las sentencias de control (condicionales, ciclos, `GOTO` y `NULL`) con sus ejercicios, y después una práctica sobre copias del esquema HR donde repaso procedimientos, funciones y triggers como los del taller. Todo se hizo en Oracle SQL Developer sobre Oracle Database 19c.
+
+## Enunciado
+
+La práctica se hizo por mi cuenta, sin entrega, con el objetivo de resolver ejercicios parecidos a los del taller sin apuntes:
+
+- **Parte 1. Repaso de sentencias de control:** `IF` en sus tres formas, lógica de tres valores con `NULL`, `CASE` simple y buscado, `LOOP`, `WHILE`, `FOR`, `EXIT`/`CONTINUE` con etiquetas, `GOTO` y la sentencia `NULL`, con un ejercicio por tema.
+- **Parte 2. Práctica sobre HR:** registrar un empleado validando su cargo, salario y departamento, una vista de resumen de departamentos actualizable con `INSTEAD OF`, y varias funciones y procedimientos más.
+
+## Desarrollo
+
+### Parte 1: Repaso de sentencias de control
+
+**Condicionales.** Repasé `IF THEN`, `IF THEN ELSE` e `IF THEN ELSIF` (se escribe `ELSIF`, sin E intermedia, y el orden de las condiciones importa porque la cascada se detiene en la primera verdadera), y las dos formas de `CASE`. Lo más importante fue la lógica de tres valores: una condición puede ser verdadera, falsa o `NULL`, y comparar con `= NULL` nunca es verdadero, así que hay que usar `IS NULL`. Incluso `NOT (vnNota > 3)` con la variable en `NULL` sigue siendo `NULL` y no entra.
+
+```sql
+DECLARE vnNota NUMBER;  -- sin inicializar = NULL
+BEGIN
+  IF vnNota = NULL THEN DBMS_OUTPUT.PUT_LINE('Nunca entra aquí'); END IF;
+  IF vnNota IS NULL THEN DBMS_OUTPUT.PUT_LINE('Esta sí: es la forma correcta'); END IF;
+  IF NOT (vnNota > 3) THEN DBMS_OUTPUT.PUT_LINE('Tampoco entra: NOT NULL sigue siendo NULL'); END IF;
+END;
+/
+```
+
+**Ejercicio del tema 1.** Debía clasificar un saldo y un estado: "Cuenta activa con saldo" si el saldo es mayor que 0 y el estado es `'A'`, "Sin saldo" si es 0 o negativo y "Dato faltante" si es `NULL`, y luego clasificar el estado con un `CASE` simple. Mi primera versión asignaba el estado dentro del `IF` en lugar de recibirlo y no incluía el `CASE`. La versión corregida pregunta primero por `NULL`, que es lo que pedía la pista:
+
+```sql
+DECLARE
+  vnSaldo  NUMBER := NULL;     -- probar también con 500 y con -10
+  vcEstado CHAR(1) := 'A';
+  vvTexto  VARCHAR2(20);
+BEGIN
+  IF vnSaldo IS NULL THEN
+    DBMS_OUTPUT.PUT_LINE('Dato faltante');
+  ELSIF vnSaldo > 0 AND vcEstado = 'A' THEN
+    DBMS_OUTPUT.PUT_LINE('Cuenta activa con saldo');
+  ELSIF vnSaldo <= 0 THEN
+    DBMS_OUTPUT.PUT_LINE('Sin saldo');
+  END IF;
+
+  CASE vcEstado
+    WHEN 'A' THEN vvTexto := 'Activa';
+    WHEN 'I' THEN vvTexto := 'Inactiva';
+    ELSE          vvTexto := 'Desconocido';
+  END CASE;
+  DBMS_OUTPUT.PUT_LINE(vvTexto);
+END;
+/
+```
+
+**Iteración.** El `LOOP` básico corre al menos una vez y la salida es responsabilidad mía (`EXIT WHEN`); el `WHILE` evalúa antes de entrar y puede correr cero veces (si la variable de control es `NULL`, no entra y no hay error); el `FOR` numérico declara el índice solo, es de solo lectura (asignarlo da PLS-00363) y `REVERSE` recorre hacia atrás. `EXIT` termina el bucle y `CONTINUE` salta a la siguiente iteración, y ambos aceptan `WHEN` y etiquetas para salir de dos bucles anidados.
+
+**Ejercicio del tema 2.** La tabla del 7 con `FOR`, los años que tarda una inversión de 1.000.000 en superar los 2.000.000 al 8 % anual con `WHILE` (10 años) y cuántos números hay que sumar con un `LOOP` básico hasta que la suma pase de 100 (14 números, con suma 105). En el último, mi versión usaba `>= 100` y el enunciado dice "pase de 100", así que lo cambié a `> 100`:
+
+```sql
+BEGIN
+  FOR vpI IN 1..10 LOOP
+    DBMS_OUTPUT.PUT_LINE('7 x ' || vpI || ' = ' || 7 * vpI);
+  END LOOP;
+END;
+/
+
+DECLARE
+  vnAnios     NUMBER := 0;
+  vnInversion NUMBER := 1000000;
+BEGIN
+  WHILE vnInversion <= 2000000 LOOP
+    vnInversion := vnInversion * 1.08;
+    vnAnios     := vnAnios + 1;
+  END LOOP;
+  DBMS_OUTPUT.PUT_LINE(vnAnios || ' años.');
+END;
+/
+
+DECLARE
+  vnI   NUMBER := 0;
+  vnSuma NUMBER := 0;
+BEGIN
+  LOOP
+    vnI    := vnI + 1;
+    vnSuma := vnSuma + vnI;
+    EXIT WHEN vnSuma > 100;
+  END LOOP;
+  DBMS_OUTPUT.PUT_LINE('Números sumados: ' || vnI || ', suma: ' || vnSuma);
+END;
+/
+```
+
+**GOTO y NULL.** `GOTO` salta a una etiqueta `<<nombre>>` del mismo ámbito y vuelve el flujo difícil de leer, por eso casi siempre se reemplaza por `EXIT`, `CONTINUE`, `RETURN` o una excepción. La sentencia `NULL` no hace nada y sirve para dejar explícito que una rama no actúa; la etiqueta debe preceder a una sentencia, por eso `<<fin>> NULL;`. En cambio, `WHEN OTHERS THEN NULL;` compila pero esconde cualquier error, así que no se escribe.
+
+```sql
+DECLARE vcError CHAR(1) := 'S';
+BEGIN
+  IF vcError = 'S' THEN GOTO fin; END IF;
+  DBMS_OUTPUT.PUT_LINE('No se imprime si hubo error');
+  <<fin>>
+  NULL;
+END;
+/
+```
+
+### Parte 2: Práctica sobre HR
+
+**Preparación.** Trabajé sobre copias de las tablas de HR con sus llaves, una secuencia de empleados, y la restricción `UNIQUE` del correo. Esa restricción tiene que existir *antes* de probar el correo duplicado: la copia hecha con `CREATE TABLE ... AS SELECT` no trae las restricciones únicas, y sin ella `DUP_VAL_ON_INDEX` nunca se dispara.
+
+```sql
+CREATE TABLE employees   AS SELECT * FROM hr.employees;
+CREATE TABLE departments AS SELECT * FROM hr.departments;
+CREATE TABLE jobs        AS SELECT * FROM hr.jobs;
+CREATE TABLE locations   AS SELECT * FROM hr.locations;
+CREATE TABLE job_history AS SELECT * FROM hr.job_history;
+
+ALTER TABLE departments ADD PRIMARY KEY (department_id);
+ALTER TABLE jobs        ADD PRIMARY KEY (job_id);
+ALTER TABLE employees   ADD PRIMARY KEY (employee_id);
+ALTER TABLE employees   ADD FOREIGN KEY (department_id) REFERENCES departments(department_id);
+ALTER TABLE employees   ADD FOREIGN KEY (job_id) REFERENCES jobs(job_id);
+ALTER TABLE employees   ADD CONSTRAINT emp_email_uk UNIQUE (email);
+
+CREATE SEQUENCE seq_employee   START WITH 300;
+CREATE SEQUENCE seq_department START WITH 280 INCREMENT BY 10;
+```
+
+**SP_REGISTRAR_EMPLEADO.** Registra un empleado, toma el id de la secuencia, valida que el salario esté entre el mínimo y el máximo de su cargo, verifica que el departamento exista, devuelve el id por un parámetro de salida y maneja el correo duplicado. Valido todo antes de tomar el número de la secuencia, porque un `ROLLBACK` no la devuelve, y no hago `COMMIT` para que lo decida quien lo invoque.
+
+```sql
+CREATE OR REPLACE PROCEDURE sp_registrar_empleado(
+    p_last_name     IN  VARCHAR2,
+    p_email         IN  VARCHAR2,
+    p_job_id        IN  VARCHAR2,
+    p_salary        IN  NUMBER,
+    p_department_id IN  NUMBER,
+    p_new_id        OUT NUMBER
+)
+IS
+    vn_min_salary jobs.min_salary%TYPE;
+    vn_max_salary jobs.max_salary%TYPE;
+    vn_dummy      NUMBER;
+BEGIN
+    -- 1. El cargo existe y traigo su rango
+    BEGIN
+        SELECT min_salary, max_salary
+        INTO   vn_min_salary, vn_max_salary
+        FROM   jobs
+        WHERE  job_id = p_job_id;
+    EXCEPTION
+        WHEN NO_DATA_FOUND THEN
+            RAISE_APPLICATION_ERROR(-20001, 'El cargo ' || p_job_id || ' no existe');
+    END;
+
+    -- 2. Salario dentro del rango
+    IF p_salary NOT BETWEEN vn_min_salary AND vn_max_salary THEN
+        RAISE_APPLICATION_ERROR(-20002,
+            'Salario fuera del rango ' || vn_min_salary || ' - ' || vn_max_salary);
+    END IF;
+
+    -- 3. El departamento existe
+    BEGIN
+        SELECT 1 INTO vn_dummy
+        FROM   departments
+        WHERE  department_id = p_department_id;
+    EXCEPTION
+        WHEN NO_DATA_FOUND THEN
+            RAISE_APPLICATION_ERROR(-20003, 'El departamento no existe');
+    END;
+
+    -- 4. Id desde la secuencia e inserción
+    p_new_id := seq_employee.NEXTVAL;
+
+    INSERT INTO employees (employee_id, last_name, email, hire_date,
+                           job_id, salary, department_id)
+    VALUES (p_new_id, p_last_name, p_email, SYSDATE,
+            p_job_id, p_salary, p_department_id);
+
+EXCEPTION
+    WHEN DUP_VAL_ON_INDEX THEN
+        p_new_id := NULL;
+        RAISE_APPLICATION_ERROR(-20004, 'El email ' || p_email || ' ya está registrado');
+END sp_registrar_empleado;
+/
+
+DECLARE v_id NUMBER;
+BEGIN
+  sp_registrar_empleado('PEREZ', 'JPEREZ', 'IT_PROG', 6000, 60, v_id);
+  DBMS_OUTPUT.PUT_LINE('Nuevo id: ' || v_id);
+  sp_registrar_empleado('PEREZ', 'JPEREZ', 'IT_PROG', 6000, 60, v_id);  -- debe fallar con ORA-20004
+END;
+/
+ROLLBACK;
+```
+
+**TRG_V_DEPTO_IO.** Una vista `V_RESUMEN_DEPTO` con el departamento, el número de empleados, el salario promedio y el nombre del gerente, y un trigger `INSTEAD OF UPDATE` que permite cambiar el nombre del departamento y su gerente. La vista no es actualizable de forma directa porque tiene `GROUP BY` y funciones de agregación: una fila de la vista resume varias filas de `EMPLOYEES`, así que Oracle no sabe qué fila física cambiar. El trigger reemplaza la operación sobre la vista por un `UPDATE` sobre `DEPARTMENTS`.
+
+```sql
+CREATE OR REPLACE VIEW v_resumen_depto AS
+SELECT d.department_id,
+       d.department_name,
+       d.manager_id,
+       m.first_name || ' ' || m.last_name AS manager_name,
+       COUNT(e.employee_id)               AS total_employees,
+       ROUND(AVG(e.salary), 2)            AS avg_salary
+FROM   departments d
+LEFT JOIN employees e ON e.department_id = d.department_id
+LEFT JOIN employees m ON m.employee_id   = d.manager_id
+GROUP BY d.department_id, d.department_name, d.manager_id,
+         m.first_name, m.last_name;
+
+CREATE OR REPLACE TRIGGER trg_v_depto_io
+    INSTEAD OF UPDATE ON v_resumen_depto
+    FOR EACH ROW
+BEGIN
+    UPDATE departments
+    SET    department_name = :NEW.department_name,
+           manager_id      = :NEW.manager_id
+    WHERE  department_id   = :OLD.department_id;
+END trg_v_depto_io;
+/
+SHOW ERRORS
+
+UPDATE v_resumen_depto SET department_name = 'Tecnología' WHERE department_id = 60;
+SELECT department_id, department_name FROM departments WHERE department_id = 60;
+ROLLBACK;
+```
+
+**Funciones.** `FN_NOMBRE_COMPLETO` devuelve nombre y apellido de un empleado (o `'NO EXISTE'`), `FN_NOMBRE_DEPARTAMENTO` devuelve el nombre de un departamento (o `NULL`) y `FN_SALARIO_ANUAL` calcula `salario * 12 * comisión`, devolviendo 0 si el empleado no existe. Al revisarlas corregí dos cosas: en `FN_NOMBRE_COMPLETO` el tipo de retorno era `employees.last_name%TYPE`, que es demasiado corto para un nombre completo (podría dar un error de tamaño), así que lo cambié a `VARCHAR2`; y en `FN_SALARIO_ANUAL` el empleado 100 no tiene comisión, y multiplicar por `NULL` devuelve `NULL`, así que usé `NVL`.
+
+```sql
+CREATE OR REPLACE FUNCTION fn_nombre_completo (p_employee_id IN NUMBER)
+RETURN VARCHAR2
+IS
+    vv_nombre VARCHAR2(60);
+BEGIN
+    SELECT first_name || ' ' || last_name
+    INTO   vv_nombre
+    FROM   employees
+    WHERE  employee_id = p_employee_id;
+    RETURN vv_nombre;
+EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+        RETURN 'NO EXISTE';
+END;
+/
+
+CREATE OR REPLACE FUNCTION fn_nombre_departamento (p_department_id IN NUMBER)
+RETURN departments.department_name%TYPE
+IS
+    vv_nombre departments.department_name%TYPE;
+BEGIN
+    SELECT department_name
+    INTO   vv_nombre
+    FROM   departments
+    WHERE  department_id = p_department_id;
+    RETURN vv_nombre;
+EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+        RETURN NULL;
+END;
+/
+
+CREATE OR REPLACE FUNCTION fn_salario_anual (p_employee_id IN NUMBER)
+RETURN NUMBER
+IS
+    vn_salario_anual NUMBER;
+BEGIN
+    SELECT salary * 12 * NVL(commission_pct, 0)
+    INTO   vn_salario_anual
+    FROM   employees
+    WHERE  employee_id = p_employee_id;
+    RETURN vn_salario_anual;
+EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+        RETURN 0;
+END;
+/
+
+SELECT fn_salario_anual(100), fn_salario_anual(145), fn_salario_anual(9999) FROM dual;
+```
+
+**FN_CATEGORIA_SALARIO.** Recibe un salario y retorna `'BAJO'` (menor a 5.000), `'MEDIO'` (de 5.000 a 10.000), `'ALTO'` (mayor a 10.000) o `'SIN DATO'` si llega `NULL`. Solo usa `IF / ELSIF / ELSE`, sin consultas. Con `NULL` todas las condiciones dan `NULL` y la ejecución cae en el `ELSE`, por eso `'SIN DATO'` va ahí; aun así es más claro preguntar primero por `IS NULL`, que es lo que dejé.
+
+```sql
+CREATE OR REPLACE FUNCTION fn_categoria_salario (p_salary IN NUMBER)
+RETURN VARCHAR2
+IS
+    vv_categoria VARCHAR2(10);
+BEGIN
+    IF p_salary IS NULL THEN
+        vv_categoria := 'SIN DATO';
+    ELSIF p_salary < 5000 THEN
+        vv_categoria := 'BAJO';
+    ELSIF p_salary <= 10000 THEN
+        vv_categoria := 'MEDIO';
+    ELSE
+        vv_categoria := 'ALTO';
+    END IF;
+    RETURN vv_categoria;
+END;
+/
+
+SELECT first_name, salary, fn_categoria_salario(salary) FROM employees;
+```
+
+**SP_CREAR_DEPARTAMENTO y SP_SUBIR_SALARIO.** Estos dos los escribí al final y los dejé incompletos; al revisarlos encontré los errores y los corregí:
+
+- En `SP_CREAR_DEPARTAMENTO` usaba `seq_department`, que no existía (ahora se crea en la preparación), y el parámetro de la locación era `VARCHAR` en lugar de `NUMBER`.
+- En `SP_SUBIR_SALARIO` el `SELECT` no tenía `WHERE` y devolvía el máximo de cualquier empleado (daba `TOO_MANY_ROWS`), el parámetro `p_nuevo_salario` es `OUT` pero lo usaba como si fuera de entrada, y el porcentaje nunca se aplicaba. Ahora busca al empleado, calcula el salario nuevo con el porcentaje y solo entonces compara con el máximo del cargo.
+
+```sql
+CREATE OR REPLACE PROCEDURE sp_crear_departamento (
+    p_name        IN  VARCHAR2,
+    p_location_id IN  NUMBER,
+    p_new_id      OUT NUMBER)
+IS
+    v_dummy NUMBER;
+BEGIN
+    SELECT 1 INTO v_dummy
+    FROM   locations
+    WHERE  location_id = p_location_id;
+
+    p_new_id := seq_department.NEXTVAL;
+
+    INSERT INTO departments (department_id, department_name, location_id)
+    VALUES (p_new_id, p_name, p_location_id);
+EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+        RAISE_APPLICATION_ERROR(-20001, 'La locación no existe.');
+END;
+/
+
+CREATE OR REPLACE PROCEDURE sp_subir_salario (
+    p_employee_id   IN  NUMBER,
+    p_porcentaje    IN  NUMBER,
+    p_nuevo_salario OUT NUMBER)
+IS
+    vn_salario NUMBER;
+    vn_max     NUMBER;
+BEGIN
+    SELECT e.salary, j.max_salary
+    INTO   vn_salario, vn_max
+    FROM   employees e JOIN jobs j ON j.job_id = e.job_id
+    WHERE  e.employee_id = p_employee_id;
+
+    p_nuevo_salario := ROUND(vn_salario * (1 + p_porcentaje / 100), 2);
+
+    IF p_nuevo_salario > vn_max THEN
+        p_nuevo_salario := NULL;
+        RAISE_APPLICATION_ERROR(-20011, 'El salario nuevo supera el salario máximo del cargo.');
+    END IF;
+
+    UPDATE employees SET salary = p_nuevo_salario WHERE employee_id = p_employee_id;
+EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+        RAISE_APPLICATION_ERROR(-20010, 'El empleado no existe.');
+END;
+/
+```
+
+## Resultado
+
+El resultado es el conjunto de ejercicios resueltos y corregidos:
+
+- Los ejercicios de los temas 1 y 2 del repaso de sentencias de control, con el caso del `NULL` resuelto.
+- Un procedimiento de registro con validaciones, una vista actualizable con `INSTEAD OF`, cuatro funciones y dos procedimientos más sobre las copias de HR.
+
+## Conclusiones
+
+Lo que más me dejó esta práctica fue revisar mi propio código como si lo fuera a sustentar: varios ejercicios compilaban pero no cumplían lo que pedía el enunciado (el `CASE` que faltaba, el `>=` en vez de `>`, el `SELECT` sin `WHERE`). También aprendí a probar los casos que deben fallar (correo duplicado, `NULL`, empleado inexistente) y no solo el camino feliz.
+
+## Lo que aprendí
+
+- Una condición puede ser verdadera, falsa o `NULL`; comparar con `= NULL` nunca es verdadero, se usa `IS NULL`, y conviene preguntar primero por `NULL`.
+- El `WHILE` puede correr cero veces, el `LOOP` básico al menos una y el índice del `FOR` es de solo lectura.
+- `GOTO` casi nunca se usa, y `WHEN OTHERS THEN NULL` esconde los errores.
+- Se valida todo antes de tomar el número de la secuencia, y los procedimientos no hacen `COMMIT`.
+- Una copia hecha con `CREATE TABLE ... AS SELECT` no trae las restricciones únicas ni las llaves: hay que agregarlas.
+- Un `SELECT ... INTO` necesita su `WHERE` para devolver una sola fila, y un parámetro `OUT` llega vacío al procedimiento.
+- Una vista con `GROUP BY` no se puede actualizar directamente; se resuelve con un trigger `INSTEAD OF`.
