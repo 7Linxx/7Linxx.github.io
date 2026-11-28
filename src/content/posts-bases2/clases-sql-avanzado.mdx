@@ -1,0 +1,369 @@
+---
+title: "Clases de SQL Avanzado - Bases de Datos 2"
+author: "Luna Calderón"
+description: "Resumen de lo visto en las clases de SQL avanzado de Bases de Datos 2 sobre el esquema HR de Oracle: reuniones, agrupaciones, subconsultas, funciones analíticas, consultas jerárquicas, operadores de conjunto, DML, vistas, índices y bloqueos."
+tags: ["bases2", "SQL Avanzado", "Oracle", "Clases"]
+publishDate: 2026-11-27
+---
+
+## Introducción
+
+En este post reúno lo que aprendí en las clases de SQL avanzado de Bases de Datos 2. Todo se practicó en Oracle SQL Developer sobre el esquema de ejemplo **HR** (empleados, departamentos, cargos, ubicaciones, países y regiones). Cada tema tiene una descripción de lo que se vio, lo que aprendí y un código de ejemplo con mis propias consultas. Los talleres donde apliqué estos temas, como el de Banco Andino, están en sus propios posts.
+
+## 1. Reuniones (JOIN)
+
+### Descripción
+
+Se vieron las reuniones internas y externas entre las tablas de HR, desde dos hasta cinco tablas, además de la auto-reunión para relacionar a cada empleado con su jefe.
+
+### Lo que aprendí
+
+- `INNER JOIN` solo conserva las filas que coinciden; `LEFT`, `RIGHT` y `FULL` conservan también las que no tienen pareja, rellenándolas con `NULL`.
+- Una auto-reunión es unir una tabla consigo misma usando dos alias (empleado y jefe). Con `LEFT JOIN` se conserva al presidente, que no tiene jefe.
+- Una condición sobre la tabla opcional de un `LEFT JOIN` escrita en el `WHERE` lo convierte en `INNER JOIN`; si se quiere conservar las filas sin pareja, la condición va en el `ON`.
+
+### Código SQL
+
+```sql
+-- Empleados con su departamento y su jefe (los que no tienen departamento o jefe también salen)
+SELECT e.last_name AS empleado,
+       d.department_name AS departamento,
+       m.last_name AS jefe
+FROM   employees e
+LEFT   JOIN departments d ON d.department_id = e.department_id
+LEFT   JOIN employees   m ON m.employee_id   = e.manager_id
+ORDER  BY e.last_name;
+
+-- Departamentos sin empleados
+SELECT d.department_name
+FROM   departments d
+LEFT   JOIN employees e ON e.department_id = d.department_id
+WHERE  e.employee_id IS NULL;
+
+-- Ubicación completa de cada departamento (cuatro tablas)
+SELECT d.department_name, l.city, c.country_name, r.region_name
+FROM   departments d
+JOIN   locations l ON l.location_id = d.location_id
+JOIN   countries c ON c.country_id  = l.country_id
+JOIN   regions   r ON r.region_id   = c.region_id;
+```
+
+## 2. Agrupación: GROUP BY, HAVING, ROLLUP y CUBE
+
+### Descripción
+
+Funciones de grupo (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`), filtrado de grupos con `HAVING` y subtotales con `ROLLUP` y `CUBE`.
+
+### Lo que aprendí
+
+- `WHERE` filtra filas antes de agrupar y `HAVING` filtra grupos después de agrupar, por eso una condición sobre `COUNT(*)` no puede ir en el `WHERE`.
+- `COUNT(*)` cuenta filas y `COUNT(columna)` no cuenta los `NULL`. Esto importa con los `LEFT JOIN`: en un departamento vacío, `COUNT(*)` da 1 y `COUNT(e.employee_id)` da 0.
+- `ROLLUP` agrega subtotales jerárquicos y un total general; `CUBE` calcula todas las combinaciones, y `GROUPING()` permite saber qué filas son subtotales.
+
+### Código SQL
+
+```sql
+-- Departamentos con más de 3 empleados y su salario promedio
+SELECT d.department_name,
+       COUNT(e.employee_id)    AS empleados,
+       ROUND(AVG(e.salary), 2) AS promedio
+FROM   departments d
+LEFT   JOIN employees e ON e.department_id = d.department_id
+GROUP  BY d.department_name
+HAVING COUNT(e.employee_id) > 3
+ORDER  BY promedio DESC;
+
+-- Nómina por departamento y cargo, con subtotales y total general
+SELECT department_id, job_id, SUM(salary) AS nomina
+FROM   employees
+WHERE  department_id IN (30, 50, 80)
+GROUP  BY ROLLUP (department_id, job_id);
+```
+
+## 3. Subconsultas y expresiones WITH
+
+### Descripción
+
+Subconsultas de una fila, de varias filas (`IN`, `ANY`, `ALL`), correlacionadas, con `EXISTS` y `NOT EXISTS`, en el `FROM` y en el `SELECT`, y expresiones comunes de tabla (CTE) con `WITH`.
+
+### Lo que aprendí
+
+- Una subconsulta correlacionada usa una columna de la consulta externa y por eso se evalúa por cada fila de afuera.
+- `NOT IN` devuelve cero filas si la subconsulta contiene un solo `NULL`; `NOT EXISTS` no tiene ese problema.
+- Una CTE calcula el resultado una vez, se puede reutilizar y deja la consulta más legible que repetir la misma subconsulta.
+
+### Código SQL
+
+```sql
+-- Empleados que ganan más que el promedio de su propio departamento (correlacionada)
+SELECT e.last_name, e.department_id, e.salary
+FROM   employees e
+WHERE  e.salary > (SELECT AVG(x.salary)
+                   FROM   employees x
+                   WHERE  x.department_id = e.department_id);
+
+-- Empleados que no son jefes de nadie (NOT EXISTS)
+SELECT e.last_name
+FROM   employees e
+WHERE  NOT EXISTS (SELECT 1 FROM employees s WHERE s.manager_id = e.employee_id);
+
+-- Lo mismo que la primera consulta, pero con WITH
+WITH prom AS (
+  SELECT department_id, AVG(salary) AS promedio
+  FROM   employees
+  WHERE  department_id IS NOT NULL
+  GROUP  BY department_id
+)
+SELECT e.last_name, e.salary, ROUND(p.promedio) AS promedio_depto
+FROM   employees e
+JOIN   prom p ON p.department_id = e.department_id
+WHERE  e.salary > p.promedio;
+```
+
+## 4. Funciones analíticas
+
+### Descripción
+
+Funciones de ventana con `OVER`: rankings (`ROW_NUMBER`, `RANK`, `DENSE_RANK`), sumas acumuladas, comparación con la fila anterior y la siguiente (`LAG`, `LEAD`), porcentajes con `RATIO_TO_REPORT`, Top-N con `FETCH FIRST` y paginación con `OFFSET`.
+
+### Lo que aprendí
+
+- Las funciones de ventana calculan sobre un grupo de filas sin colapsarlas, a diferencia de `GROUP BY`.
+- `RANK` salta posiciones después de un empate (1, 1, 3) y `DENSE_RANK` no (1, 1, 2); `ROW_NUMBER` nunca repite.
+- Como las funciones de ventana se calculan después del `WHERE`, para filtrar por ellas hay que envolver la consulta en otra.
+- Si el `OVER` tiene `ORDER BY`, el marco por defecto es `RANGE`, que incluye las filas empatadas; `ROWS` cuenta filas físicas.
+
+### Código SQL
+
+```sql
+-- Los 2 mejor pagados de cada departamento
+SELECT *
+FROM  (SELECT department_id, last_name, salary,
+              DENSE_RANK() OVER (PARTITION BY department_id ORDER BY salary DESC) AS puesto
+       FROM   employees)
+WHERE  puesto <= 2
+ORDER  BY department_id, puesto;
+
+-- Nómina acumulada por fecha de contratación y porcentaje dentro del departamento
+SELECT last_name, hire_date, salary,
+       SUM(salary) OVER (ORDER BY hire_date, employee_id
+                         ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS acumulado,
+       ROUND(100 * RATIO_TO_REPORT(salary) OVER (PARTITION BY department_id), 1) AS pct_depto
+FROM   employees;
+
+-- Días entre la contratación de un empleado y la del anterior en su departamento
+SELECT department_id, last_name, hire_date,
+       hire_date - LAG(hire_date) OVER (PARTITION BY department_id ORDER BY hire_date) AS dias_desde_anterior
+FROM   employees;
+
+-- Los 5 salarios más altos (incluye empates) y una página de 10 en 10
+SELECT last_name, salary FROM employees ORDER BY salary DESC FETCH FIRST 5 ROWS WITH TIES;
+SELECT employee_id, last_name FROM employees ORDER BY employee_id OFFSET 10 ROWS FETCH NEXT 10 ROWS ONLY;
+```
+
+## 5. Consultas jerárquicas
+
+### Descripción
+
+Recorrido de la jerarquía de empleados (cada empleado apunta a su jefe con `manager_id`) usando `CONNECT BY` y también con una CTE recursiva.
+
+### Lo que aprendí
+
+- Las consultas jerárquicas recorren una tabla que se apunta a sí misma, con `START WITH` para la raíz y `CONNECT BY PRIOR` para la relación padre-hijo.
+- `LEVEL`, `SYS_CONNECT_BY_PATH` y `CONNECT_BY_ISLEAF` dan el nivel, la ruta y si el nodo es hoja. Cambiar de lado el `PRIOR` hace que el recorrido suba en vez de bajar.
+- La CTE recursiva tiene un caso base y un paso recursivo unidos con `UNION ALL`; es estándar y portable, mientras que `CONNECT BY` es propio de Oracle.
+
+### Código SQL
+
+```sql
+-- Organigrama con CONNECT BY
+SELECT LPAD(' ', (LEVEL - 1) * 3) || last_name AS organigrama, LEVEL AS nivel
+FROM   employees
+START  WITH manager_id IS NULL
+CONNECT BY PRIOR employee_id = manager_id
+ORDER  SIBLINGS BY last_name;
+
+-- El mismo recorrido con CTE recursiva, con la ruta desde el presidente
+WITH jerarquia (employee_id, last_name, nivel, ruta) AS (
+  SELECT employee_id, last_name, 1, CAST(last_name AS VARCHAR2(1000))
+  FROM   employees
+  WHERE  manager_id IS NULL
+  UNION ALL
+  SELECT e.employee_id, e.last_name, j.nivel + 1, j.ruta || ' > ' || e.last_name
+  FROM   employees e
+  JOIN   jerarquia j ON e.manager_id = j.employee_id
+)
+SELECT * FROM jerarquia;
+```
+
+## 6. Operadores de conjunto
+
+### Descripción
+
+`UNION`, `UNION ALL`, `INTERSECT` y `MINUS` para combinar resultados de varias consultas.
+
+### Lo que aprendí
+
+- Las consultas deben tener el mismo número de columnas y tipos compatibles.
+- `UNION` elimina duplicados y `UNION ALL` no, por lo que es más rápido.
+- Los operadores de conjunto consideran iguales dos `NULL`, mientras que el operador `=` no.
+
+### Código SQL
+
+```sql
+-- Empleados que han cambiado de cargo (INTERSECT) y los que nunca lo han hecho (MINUS)
+SELECT employee_id FROM employees
+INTERSECT
+SELECT employee_id FROM job_history;
+
+SELECT employee_id FROM employees
+MINUS
+SELECT employee_id FROM job_history;
+```
+
+## 7. Funciones de fila
+
+### Descripción
+
+Funciones para transformar cada fila: condicionales (`CASE`, `DECODE`), manejo de nulos (`NVL`, `NVL2`, `COALESCE`, `NULLIF`), fechas, texto y `LISTAGG`.
+
+### Lo que aprendí
+
+- Cualquier operación aritmética con `NULL` da `NULL`; por eso el ingreso con comisión necesita `NVL(commission_pct, 0)`.
+- `CASE` es estándar y `DECODE` es la versión propia de Oracle.
+- Con las fechas se puede calcular antigüedad (`MONTHS_BETWEEN`), sumar meses (`ADD_MONTHS`) y cortar al inicio del mes (`TRUNC(fecha, 'MM')`).
+- `LISTAGG` junta en una sola línea los textos de un grupo.
+
+### Código SQL
+
+```sql
+SELECT last_name,
+       CASE WHEN salary >= 15000 THEN 'Alto'
+            WHEN salary >= 8000  THEN 'Medio'
+            ELSE 'Bajo' END                                  AS categoria,
+       salary * 12 * (1 + NVL(commission_pct, 0))            AS ingreso_anual,
+       TRUNC(MONTHS_BETWEEN(SYSDATE, hire_date) / 12)        AS anios_en_la_empresa
+FROM   employees;
+
+SELECT department_id,
+       LISTAGG(last_name, ', ') WITHIN GROUP (ORDER BY last_name) AS empleados
+FROM   employees
+WHERE  department_id IS NOT NULL
+GROUP  BY department_id;
+```
+
+## 8. DML avanzado y transacciones
+
+### Descripción
+
+Se trabajó sobre copias de las tablas de HR para no dañar el esquema original: `INSERT` desde una consulta, `UPDATE` y `DELETE` con subconsultas, `MERGE`, `INSERT ALL` condicional y control de transacciones con `SAVEPOINT`.
+
+### Lo que aprendí
+
+- Trabajar sobre copias (`CREATE TABLE ... AS SELECT`) evita alterar un esquema de referencia.
+- `MERGE` actualiza o inserta en una sola sentencia según exista o no la fila.
+- `ROLLBACK TO SAVEPOINT` deshace solo una parte de la transacción.
+- Una sentencia DDL (`CREATE`, `ALTER`, `DROP`) hace `COMMIT` automático de lo pendiente.
+
+### Código SQL
+
+```sql
+-- Copia para practicar
+CREATE TABLE emp_copia AS SELECT * FROM employees;
+
+-- MERGE: actualizar si existe, insertar si no
+MERGE INTO emp_copia c
+USING (SELECT employee_id, salary FROM employees WHERE department_id = 60) o
+ON    (c.employee_id = o.employee_id)
+WHEN MATCHED THEN UPDATE SET c.salary = o.salary * 1.05;
+
+-- Transacción con SAVEPOINT
+UPDATE emp_copia SET salary = salary * 2 WHERE department_id = 90;
+SAVEPOINT despues_de_duplicar;
+DELETE FROM emp_copia WHERE department_id = 90;
+ROLLBACK TO despues_de_duplicar;   -- deshace solo el DELETE
+ROLLBACK;                          -- deshace todo lo pendiente
+```
+
+## 9. Vistas, secuencias y sinónimos
+
+### Descripción
+
+Creación de vistas (complejas, con `WITH CHECK OPTION` y de solo lectura), una secuencia para generar números consecutivos y un sinónimo.
+
+### Lo que aprendí
+
+- Una vista guarda una consulta y se usa como si fuera una tabla.
+- `WITH CHECK OPTION` impide cambios que dejarían la fila fuera de la vista y `WITH READ ONLY` impide cualquier modificación.
+- El número de una secuencia no se devuelve con el `ROLLBACK`.
+
+### Código SQL
+
+```sql
+CREATE OR REPLACE VIEW v_emp_ventas AS
+SELECT employee_id, last_name, salary, department_id
+FROM   emp_copia
+WHERE  department_id = 80
+WITH CHECK OPTION;
+
+CREATE SEQUENCE seq_demo START WITH 1000 INCREMENT BY 5 NOCACHE;
+SELECT seq_demo.NEXTVAL FROM dual;
+
+CREATE SYNONYM emp FOR emp_copia;
+```
+
+## 10. Índices y plan de ejecución
+
+### Descripción
+
+Lectura del plan con `EXPLAIN PLAN` y `DBMS_XPLAN.DISPLAY`, y creación de índices normales, compuestos, únicos, basados en función e invisibles, además del uso de hints.
+
+### Lo que aprendí
+
+- Un índice solo se usa si la consulta filtra por sus columnas tal como fueron indexadas; para consultas con funciones como `UPPER(columna)` existen los índices basados en función.
+- En un índice compuesto importa el orden de las columnas: sirve a las consultas que filtran por la primera.
+- El optimizador decide el plan según las estadísticas de la tabla, y en tablas muy pequeñas puede preferir el full scan.
+- Un índice invisible permite probar si hace falta sin eliminarlo.
+
+### Código SQL
+
+```sql
+EXPLAIN PLAN FOR SELECT * FROM emp_copia WHERE UPPER(last_name) = 'KING';
+SELECT * FROM TABLE(DBMS_XPLAN.DISPLAY);
+
+CREATE INDEX ix_emp_upper ON emp_copia (UPPER(last_name));
+EXEC DBMS_STATS.GATHER_TABLE_STATS(USER, 'EMP_COPIA')
+
+ALTER INDEX ix_emp_upper INVISIBLE;
+ALTER INDEX ix_emp_upper VISIBLE;
+```
+
+## 11. Bloqueos: SELECT ... FOR UPDATE
+
+### Descripción
+
+Bloqueo de filas con dos sesiones abiertas: `FOR UPDATE`, `NOWAIT`, `WAIT n`, `SKIP LOCKED`, `FOR UPDATE OF` y `LOCK TABLE`.
+
+### Lo que aprendí
+
+- `FOR UPDATE` bloquea las filas desde que se leen hasta el `COMMIT` o `ROLLBACK`, así otra sesión no las cambia mientras se decide qué hacer con ellas.
+- Con `NOWAIT` la otra sesión recibe un error inmediato (ORA-00054), con `WAIT n` espera como máximo n segundos y con `SKIP LOCKED` se salta las filas ocupadas, útil para colas de trabajo.
+- Un `UPDATE` o `DELETE` normal también bloquea las filas que toca hasta confirmar o deshacer.
+
+### Código SQL
+
+```sql
+-- Sesión 1: bloquea las filas del departamento 60
+SELECT employee_id, salary FROM emp_copia WHERE department_id = 60 FOR UPDATE;
+
+-- Sesión 2: según la variante, espera, falla de inmediato o se salta lo bloqueado
+SELECT * FROM emp_copia WHERE employee_id = 103 FOR UPDATE NOWAIT;
+SELECT * FROM emp_copia WHERE department_id IN (60, 90) FOR UPDATE SKIP LOCKED;
+
+-- Sesión 1: libera los bloqueos
+ROLLBACK;
+```
+
+## Conclusiones
+
+Lo que más me sirvió de estas clases fue entender que una consulta que no falla no necesariamente es correcta: los `NULL` en `COUNT`, `NOT IN` y los promedios, o un filtro en el lugar equivocado de un `LEFT JOIN`, dan resultados incorrectos sin ningún error. También aprendí a leer los planes de ejecución para saber si un índice realmente se usa y a pensar en el bloqueo de filas cuando varias sesiones trabajan sobre los mismos datos. Todo esto lo apliqué después en el taller de Banco Andino.
