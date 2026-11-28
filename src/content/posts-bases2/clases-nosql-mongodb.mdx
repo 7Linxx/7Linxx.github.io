@@ -1,0 +1,380 @@
+---
+title: "Clases de NoSQL con MongoDB - Bases de Datos 2"
+author: "Luna Calderón"
+description: "Resumen de las clases de NoSQL de Bases de Datos 2 con MongoDB: tipos de bases NoSQL, documentos, colecciones y BSON, entorno de trabajo (Atlas, Compass, mongosh), inserción, actualización, eliminación, operadores de consulta, proyección, ordenamiento, paginación y una introducción al Aggregation Framework."
+tags: ["bases2", "NoSQL", "MongoDB", "MQL", "Clases"]
+publishDate: 2026-11-28
+---
+
+## Introducción
+
+Este fue mi tema favorito del semestre. En este post reúno lo que aprendí en las clases de NoSQL de Bases de Datos 2, con la presentación del curso, los scripts que trabajamos en clase y el manual de MQL del docente como apoyo. Casi todo se practicó en MongoDB Atlas, por eso hay pocas capturas y el post se centra en los conceptos y en el código. Cada tema tiene una descripción de lo que se vio, lo que aprendí y el código de ejemplo. Los talleres, el modelado y el laboratorio donde apliqué estos temas están en sus propios posts.
+
+## 1. Bases de datos NoSQL y escalabilidad
+
+### Descripción
+
+Se empezó por qué es una base de datos NoSQL y sus cuatro familias: **documentales** (cada clave se empareja con una estructura compleja llamada documento, como en MongoDB), **de grafos** (redes de datos, como las conexiones sociales), **clave-valor** (las más simples: un nombre de atributo con su valor) y **orientadas a columnas** (como Cassandra o HBase, pensadas para consultar grandes conjuntos de datos). También se vieron el escalamiento horizontal y la replicación.
+
+### Lo que aprendí
+
+- Una base NoSQL no se queda en filas y columnas: según el tipo de datos y de consultas se elige una familia distinta, y MongoDB pertenece a las documentales.
+- El escalamiento horizontal reparte los datos entre varios servidores, en lugar de hacer más grande uno solo.
+- La replicación mantiene copias de los datos en varios servidores, así la base sigue disponible si uno falla.
+- En MongoDB las bases de datos y las colecciones se crean de forma perezosa: no existen hasta que se inserta el primer documento.
+
+### Código MongoDB
+
+La comparación entre SQL y MQL que sirve de punto de partida:
+
+```javascript
+// SQL:  SELECT * FROM users WHERE age > 18;
+db.users.find({ age: { $gt: 18 } })
+
+// Equivalencias de conceptos
+// Database    -> Database
+// Table       -> Collection
+// Row         -> Document
+// Column      -> Field
+// Primary key -> _id (ObjectId por defecto)
+// JOIN        -> $lookup / documentos embebidos
+// GROUP BY    -> $group en aggregation
+// INDEX       -> createIndex()
+```
+
+## 2. Documentos, colecciones y BSON
+
+### Descripción
+
+Un **documento** es la unidad básica de MongoDB: se ve como un objeto JSON, pero se guarda en un formato binario llamado BSON. Una **colección** agrupa documentos, normalmente con campos en común, y es el equivalente a una tabla pero sin esquema fijo. Se comparó JSON con BSON y se vieron los tipos de dato más usados.
+
+### Lo que aprendí
+
+- JSON es amigable, legible y muy usado, pero está basado en texto, ocupa más espacio y solo tiene tipos limitados (string, boolean, number y arrays).
+- BSON es la representación binaria de JSON: es más compacto, de alto rendimiento y agrega tipos como Date, ObjectId, Decimal128, long y binarios. Su desventaja es que no es un estándar y está pensado para la máquina, no para leerlo.
+- Todo documento tiene un `_id` único dentro de su colección; si no se da, MongoDB crea un `ObjectId`.
+- Para dinero no se usa `Double` por los errores de punto flotante (0.1 + 0.2 no da 0.3); se usa `Decimal128`.
+- Una colección puede mezclar documentos de formas distintas, pero conviene mantenerlos uniformes.
+
+### Código MongoDB
+
+```javascript
+// Un documento con subdocumento, arreglo, decimal y fecha
+db.productos.insertOne({
+  nombre: "Laptop Dell XPS 13",
+  precio: Decimal128("1299.99"),
+  marca: "Dell",
+  caracteristicas: { ram: "16GB", cpu: "Intel i7", pantalla: 13.4 },
+  tags: ["portátil", "ultrabook", "trabajo"],
+  stock: 23,
+  fechaCreacion: new Date("2026-01-15T10:30:00Z")
+})
+
+// _id explícito o automático
+db.usuarios.insertOne({ _id: "user_001", nombre: "Ana" })   // _id propio
+db.usuarios.insertOne({ nombre: "Luis" })                   // MongoDB agrega un ObjectId
+```
+
+## 3. Entorno de trabajo: Atlas, Compass, VS Code, Docker y mongosh
+
+### Descripción
+
+Se mostraron las formas de trabajar con MongoDB: **MongoDB Atlas** (la nube, con un clúster gratuito de 512 MB a 5 GB, RAM compartida y sin tarjeta de crédito), **Compass** (interfaz gráfica), la extensión de **VS Code** (los archivos `.mongodb` y `.js`), MongoDB corriendo en **Docker** y la consola **mongosh**. Casi todo el semestre trabajé con Atlas y VS Code.
+
+### Lo que aprendí
+
+- Atlas permite crear un clúster en la nube sin instalar nada, y desde ahí se conecta con Compass, VS Code o mongosh.
+- En VS Code el comando `use("base")` selecciona la base dentro del archivo, mientras que `use base` solo funciona escrito en la consola.
+- Los comandos `use` y `show` solo existen en el shell; en un archivo se usa `use("nombre")` y `db.getCollection("coleccion")`.
+
+### Código MongoDB
+
+```javascript
+// En la consola mongosh
+show dbs
+use tienda
+db.productos.insertOne({ nombre: "Camiseta", precio: 19.99, stock: 50 })
+db.productos.find()
+
+// En un archivo .mongodb o .js de VS Code
+use("sample_mflix");
+db.getCollection("movies").find({ year: 2015 }).limit(5);
+```
+
+## 4. Insertar documentos
+
+### Descripción
+
+Se vieron `insertOne` para un documento y `insertMany` para varios, con documentos simples, con subdocumentos, con arreglos y con `_id` propio.
+
+### Lo que aprendí
+
+- `insertOne` devuelve `acknowledged` y el `insertedId`; `insertMany` devuelve los ids de todos.
+- Un `_id` repetido da el error E11000 de llave duplicada, porque el `_id` es único.
+- Por defecto `insertMany` es ordenado: si uno falla, los siguientes no se insertan. Con `{ ordered: false }` se siguen insertando los demás y solo falla el repetido.
+
+### Código MongoDB
+
+```javascript
+use("db2_20242")
+
+// Simple, con subdocumento, con arreglo y con _id propio
+db.nombreColeccion.insertOne({ nombre: "Juan", edad: 30, ciudad: "Madrid" });
+
+db.nombreColeccion.insertOne({
+  nombre: "Ana", edad: 25,
+  direccion: { calle: "Calle Falsa", numero: 123 }
+});
+
+db.nombreColeccion.insertOne({
+  nombre: "Carlos", edad: 28,
+  hobbies: ["fútbol", "lectura", "viajar"]
+});
+
+db.nombreColeccion.insertOne({
+  _id: ObjectId("60b8d55f4f1a2c001c8c8c8c"),
+  nombre: "Laura", edad: 32
+});
+
+// Varios documentos a la vez
+db.nombreColeccion.insertMany([
+  { nombre: "Pedro", edad: 24 },
+  { nombre: "Luisa", edad: 27 }
+]);
+
+// _id repetido: ordered: false permite que el resto se inserte
+db.nombreColeccion.insertMany([
+  { _id: 1, nombre: "Teresa", edad: 30 },
+  { _id: 1, nombre: "Pablo", edad: 22 }   // E11000: duplicate key
+], { ordered: false });
+```
+
+## 5. Actualizar documentos
+
+### Descripción
+
+Una actualización tiene dos partes: el **filtro** (qué documentos) y el **documento de actualización** (qué cambia). Se vieron `updateOne`, `updateMany`, `upsert` y los operadores de campo y de arreglo.
+
+### Lo que aprendí
+
+- `$set` cambia o crea un campo, `$inc` suma (o resta con un número negativo), `$unset` elimina un campo y `$rename` lo renombra.
+- Para arreglos: `$push` agrega un elemento, `$pull` quita los que cumplan una condición, `$pop` quita el primero (-1) o el último (1) y `$addToSet` agrega solo si no existe.
+- Con `{ upsert: true }` se actualiza si el documento existe y se inserta si no existe.
+- `replaceOne` reemplaza el documento completo y se pierden los campos que no se envíen; para cambios parciales conviene `updateOne` con `$set`.
+
+### Código MongoDB
+
+```javascript
+use("db2_20242")
+
+db.nombreColeccion.updateOne({ nombre: "Juan" }, { $set: { edad: 31 } });
+db.nombreColeccion.updateOne({ nombre: "Ana" }, { $inc: { edad: 1 } });
+db.nombreColeccion.updateOne({ nombre: "Carlos" }, { $set: { pais: "España" } });
+db.nombreColeccion.updateOne({ nombre: "Patricia" }, { $unset: { edad: "" } });
+
+// Arreglos
+db.nombreColeccion.updateOne({ nombre: "Sofía" }, { $push: { hobbies: "arte" } });
+db.nombreColeccion.updateOne({ nombre: "Sofía" }, { $pull: { hobbies: "deportes" } });
+db.nombreColeccion.updateOne({ nombre: "Sofía" }, { $pop: { hobbies: 1 } });   // quita el último
+
+// upsert: si "Luis" no existe, se crea
+db.nombreColeccion.updateOne(
+  { nombre: "Luis" },
+  { $set: { edad: 28 } },
+  { upsert: true }
+);
+
+// Varios documentos
+db.nombreColeccion.updateMany({ ciudad: "Madrid" }, { $set: { estado: "activo" } });
+db.nombreColeccion.updateMany({ edad: { $lt: 30 } }, { $inc: { edad: 1 } });
+db.nombreColeccion.updateMany({ estado: "inactivo" }, { $unset: { fechaDeBaja: "" } });
+db.nombreColeccion.updateMany(
+  { departamento: "ventas" },
+  { $set: { estado: "activo", fechaActualizacion: new Date() } }
+);
+db.nombreColeccion.updateMany({ edad: { $lt: 18 } }, { $set: { categoria: "menor" } });
+```
+
+## 6. Eliminar documentos
+
+### Descripción
+
+Se vieron `deleteOne` para borrar el primer documento que coincida y `deleteMany` para borrar todos los que cumplan el filtro.
+
+### Lo que aprendí
+
+- `deleteMany({})` con el filtro vacío borra todos los documentos de la colección, así que hay que usarlo con cuidado.
+- Antes de borrar conviene probar el mismo filtro con `find` o `countDocuments` para ver qué se va a eliminar.
+- `deleteMany` devuelve `deletedCount`, con la cantidad de documentos borrados.
+
+### Código MongoDB
+
+```javascript
+// Probar el filtro antes de borrar
+db.clientes.countDocuments({ edad: { $lt: 18 } })
+
+db.clientes.deleteOne({ email: "maria@example.com" })
+db.clientes.deleteMany({ edad: { $lt: 18 } })
+db.clientes.deleteMany({})    // borra TODO: cuidado
+```
+
+## 7. Consultas: comparación, lógicos y expresiones regulares
+
+### Descripción
+
+Se vio `find` con operadores de comparación (`$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$nin`), lógicos (`$and`, `$or`, `$not`, `$nor`), de elemento (`$exists`) y de evaluación (`$regex`). También se mencionó Atlas Search, la búsqueda de texto de Atlas.
+
+### Lo que aprendí
+
+- Varias condiciones separadas por coma en un filtro funcionan como un `AND` implícito.
+- `$or`, `$and` y `$nor` reciben un arreglo de condiciones; `$not` invierte una condición.
+- `$in` y `$nin` comparan contra una lista de valores.
+- `$exists` distingue un campo ausente de uno con valor.
+- `$regex` busca patrones (`^` al inicio, `$` al final) y con `$options: 'i'` ignora mayúsculas; si el patrón no empieza con `^` no aprovecha bien los índices.
+
+### Código MongoDB
+
+```javascript
+db.usuarios.find({ $and: [ { edad: { $gte: 18 } }, { ciudad: "Madrid" } ] });
+
+db.usuarios.find({ $or: [ { estado: "activo" }, { ciudad: "Barcelona" } ] });
+
+db.usuarios.find({ edad: { $gt: 20, $lt: 30 } });                       // rango
+
+db.usuarios.find({ ciudad: { $in: ["Madrid", "Barcelona", "Valencia"] } });
+
+db.usuarios.find({ estado: { $nin: ["inactivo", "suspendido"] } });
+
+db.usuarios.find({ telefono: { $exists: true } });
+
+db.usuarios.find({ nombre: { $regex: /^A/, $options: "i" } });           // empieza por A
+
+db.usuarios.find({
+  $and: [
+    { edad: { $gt: 18 } },
+    { $or: [ { ciudad: "Madrid" }, { ciudad: "Barcelona" } ] },
+    { estado: { $ne: "inactivo" } }
+  ]
+});
+```
+
+## 8. Consultas sobre arreglos, subdocumentos y $expr
+
+### Descripción
+
+Se vieron los operadores para arreglos (`$all`, `$size`, `$elemMatch`), cómo consultar campos de subdocumentos con la notación de punto y `$expr`, que permite usar expresiones de agregación dentro de un `find` (por ejemplo, comparar dos campos entre sí).
+
+### Lo que aprendí
+
+- Filtrar por un valor de un campo que es un arreglo devuelve el documento si alguno de sus elementos coincide.
+- `$all` exige que el arreglo contenga todos los valores, `$size` que tenga un tamaño exacto y `$elemMatch` que un mismo elemento cumpla varias condiciones a la vez.
+- Los subdocumentos se consultan con la notación de punto entre comillas, por ejemplo `"direccion.calle"`.
+- `$expr` sirve para comparar campos del mismo documento.
+
+### Código MongoDB
+
+```javascript
+// Que contenga "fútbol" y tenga exactamente 2 hobbies
+db.usuarios.find({ hobbies: { $all: ["fútbol"], $size: 2 } });
+
+// Un mismo elemento del arreglo debe cumplir las dos condiciones
+db.estudiantes.find({
+  notas: { $elemMatch: { materia: "matemáticas", nota: { $gte: 7 } } }
+});
+
+// Subdocumento con notación de punto
+db.nombreColeccion.find({ "direccion.calle": "Calle A" });
+
+// Comparar dos campos del mismo documento
+db.productos.find({ $expr: { $gt: ["$descuento", "$margen"] } });
+```
+
+## 9. Proyección, ordenamiento y paginación
+
+### Descripción
+
+Se vio cómo elegir qué campos devuelve un `find` (proyección), cómo ordenar con `sort`, y cómo limitar y paginar con `limit` y `skip`. En clase se explicó con un ejemplo de seis elementos y páginas de dos (`limit = 2`, con `skip` de 0, 2 y 4). Este tema lo profundicé en mi laboratorio.
+
+### Lo que aprendí
+
+- En la proyección `1` incluye un campo y `0` lo excluye; el `_id` sale siempre salvo que se ponga `_id: 0`, y no se pueden mezclar inclusiones y exclusiones (excepto para el `_id`).
+- `sort` usa `1` para ascendente y `-1` para descendente, y acepta varios campos.
+- `limit` restringe cuántos documentos se devuelven y `skip` cuántos se saltan antes de empezar, así que `skip` más `limit` forman la paginación.
+- `skip` se vuelve lento con desplazamientos grandes; para tablas muy grandes es mejor paginar con el último `_id` de la página anterior.
+
+### Código MongoDB
+
+```javascript
+// Proyección
+db.usuarios.find({ ciudad: "Madrid" }, { nombre: 1, edad: 1 });
+db.usuarios.find({}, { nombre: 1, _id: 0 });
+db.usuarios.find({}, { password: 0 });
+
+// Ordenar
+db.usuarios.find().sort({ edad: 1 });
+db.usuarios.find().sort({ ciudad: 1, edad: -1 });
+
+// Paginación con páginas de 2: limit = 2 y skip = 0, 2, 4
+db.usuarios.find().sort({ _id: 1 }).skip(0).limit(2);   // página 1
+db.usuarios.find().sort({ _id: 1 }).skip(2).limit(2);   // página 2
+db.usuarios.find().sort({ _id: 1 }).skip(4).limit(2);   // página 3
+
+// Paginación basada en el último _id
+const pag1 = db.usuarios.find().sort({ _id: 1 }).limit(2).toArray();
+const ultimoId = pag1[pag1.length - 1]._id;
+db.usuarios.find({ _id: { $gt: ultimoId } }).sort({ _id: 1 }).limit(2);
+```
+
+## 10. Introducción al Aggregation Framework
+
+### Descripción
+
+El Aggregation Framework procesa los documentos a través de una **pipeline**: una lista de etapas donde la salida de cada una es la entrada de la siguiente. Se vieron `$match` para filtrar, `$group` para agrupar y calcular, `$sort` y `$limit` para ordenar y limitar, y `$lookup`, que une dos colecciones de forma parecida a un `JOIN`. Al final se mostraron las funciones de Atlas.
+
+### Lo que aprendí
+
+- El orden de las etapas importa: filtrar primero con `$match` reduce los documentos que siguen en la pipeline.
+- `$group` agrupa por el valor de `_id` y calcula acumuladores como `$sum`, `$avg`, `$min` y `$max`.
+- `$lookup` recibe la colección a unir (`from`), el campo local, el campo de la otra colección y el nombre del campo nuevo (`as`).
+- Un `$match` después de un `$group` funciona como el `HAVING` de SQL.
+
+### Código MongoDB
+
+```javascript
+// Cantidad de usuarios por ciudad
+db.usuarios.aggregate([
+  { $group: { _id: "$ciudad", total: { $sum: 1 } } }
+]);
+
+// Filtrar, agrupar, ordenar y limitar
+db.usuarios.aggregate([
+  { $match: { estado: "activo" } },
+  { $group: { _id: "$ciudad", total: { $sum: 1 }, edadPromedio: { $avg: "$edad" } } },
+  { $sort: { total: -1 } },
+  { $limit: 3 }
+]);
+
+// Unir usuarios con sus pedidos (parecido a un JOIN)
+db.usuarios.aggregate([
+  {
+    $lookup: {
+      from: "pedidos",          // colección a unir
+      localField: "_id",        // campo local
+      foreignField: "usuarioId",// campo en la colección unida
+      as: "pedidos"             // nombre del campo nuevo
+    }
+  }
+]);
+```
+
+## Conclusiones
+
+Con estas clases pasé de pensar en tablas y filas a pensar en documentos: un solo documento puede traer subdocumentos y arreglos, y las consultas se escriben como documentos con operadores. Lo que más me gustó fue ver que casi todo lo que hacía en SQL tiene su equivalente en MQL, pero con la ventaja de poder guardar la información tal como la usa la aplicación.
+
+## Lo que aprendí sobre NoSQL
+
+- Las bases de datos documentales guardan documentos en colecciones sin esquema fijo, y se crean de forma perezosa al insertar el primer documento.
+- BSON agrega tipos que JSON no tiene (Date, ObjectId, Decimal128), y para dinero se usa Decimal128 y no Double.
+- Insertar, actualizar y eliminar tienen versión de uno y de varios, y los operadores (`$set`, `$inc`, `$push`, `$pull`, `$unset`) modifican sin reemplazar el documento.
+- Las consultas combinan operadores de comparación, lógicos, de arreglos y expresiones regulares, y la proyección, el orden y la paginación controlan qué y cuánto se devuelve.
+- El Aggregation Framework permite agrupar, unir y transformar datos con una pipeline, algo que en SQL requeriría varias consultas.
