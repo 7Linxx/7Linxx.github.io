@@ -1237,6 +1237,282 @@ END;
 --------------------------------------------------------------------------------
 ```
 
+## Ejercicios propuestos - Módulo 1: Sentencias de control
+
+### Ejercicio 1 - Clasificación por semestre
+
+**Punto como aparece en el script:**
+
+> Escriba un bloque que recorra `CTRL_ESTUDIANTE` e imprima, por cada estudiante, si pertenece a primer año (semestre 1 o 2), ciclo básico (3 a 6) o ciclo profesional (7 o más).  
+> Pista: `CASE` buscado dentro de un `FOR` sobre cursor.  
+> Logrado si: la salida tiene 8 líneas y ningún estudiante queda sin clasificar.
+
+#### Script que lo soluciona
+
+```sql
+SET SERVEROUTPUT ON;
+
+DECLARE
+  v_ciclo VARCHAR2(20);
+BEGIN
+  FOR r_estudiante IN (
+    SELECT id_estudiante, nombre, semestre
+    FROM ctrl_estudiante
+  ) LOOP
+    v_ciclo := CASE
+      WHEN r_estudiante.semestre <= 2 THEN 'PRIMER ANIO'
+      WHEN r_estudiante.semestre <= 6 THEN 'CICLO BASICO'
+      ELSE 'CICLO PROFESIONAL'
+    END;
+
+    DBMS_OUTPUT.PUT_LINE(
+      r_estudiante.nombre || ': ' || v_ciclo
+    );
+  END LOOP;
+END;
+/
+```
+
+#### Qué hace
+
+Recorre los ocho estudiantes y asigna una clasificación según su semestre. El resultado se imprime una sola vez por estudiante.
+
+#### Cómo lo pensé
+
+Usé un `FOR` sobre un cursor implícito porque `FOR` abre, recorre y cierra automáticamente el cursor. Dentro utilicé una expresión `CASE` porque necesita devolver directamente el nombre del ciclo y asignarlo a `v_ciclo`.
+
+#### Qué aprendí
+
+- Una expresión `CASE` puede devolver un valor y asignarse directamente a una variable.
+- Las condiciones se evalúan en orden. Como el primer año llega hasta el semestre 2 y el ciclo básico hasta el 6, las siguientes condiciones no necesitan repetir esos límites inferiores.
+- El índice del `FOR` no debe declararse ni modificarse.
+- El bloque produce una línea por cada fila encontrada.
+
+### Ejercicio 2 - Nota faltante
+
+**Punto como aparece en el script:**
+
+> Recorra `CTRL_NOTA` e imprima el nombre de los estudiantes que tengan al menos un corte sin registrar. No use `WHERE` en la consulta; la detección debe hacerse con una estructura de control.  
+> Pista: `IF` con `OR` y la comparación `IS NULL`.  
+> Logrado si: aparece `Felipe Cardenas` y nadie más.
+
+#### Script que lo soluciona
+
+```sql
+SET SERVEROUTPUT ON;
+
+BEGIN
+  FOR r_nota IN (
+    SELECT n.id_estudiante,
+           e.nombre,
+           n.corte1,
+           n.corte2,
+           n.corte3
+    FROM ctrl_nota n
+    JOIN ctrl_estudiante e
+      ON e.id_estudiante = n.id_estudiante
+  ) LOOP
+    IF r_nota.corte1 IS NULL
+       OR r_nota.corte2 IS NULL
+       OR r_nota.corte3 IS NULL
+    THEN
+      DBMS_OUTPUT.PUT_LINE(
+        r_nota.nombre || ': tiene al menos un corte sin registrar'
+      );
+    END IF;
+  END LOOP;
+END;
+/
+```
+
+#### Qué hace
+
+Consulta todas las filas de notas y revisa los tres cortes dentro de un `IF`. Solo imprime al estudiante si al menos uno de los cortes contiene `NULL`.
+
+#### Cómo lo pensé
+
+No puse `WHERE corte IS NULL` porque el ejercicio pide detectar la ausencia de datos desde una estructura de control. Separé los tres casos dentro de un `IF` con `OR`, usando `IS NULL`, que es la única forma correcta de preguntar por un valor nulo.
+
+#### Qué aprendí
+
+- Comparar con `= NULL` devuelve `NULL`, no verdadero.
+- `IS NULL` permite detectar correctamente una ausencia de datos.
+- `OR` solo requiere que una condición sea verdadera.
+- Para limitar correctamente el resultado, la consulta debe detenerse en cada fila que tenga al menos una nota nula.
+
+### Ejercicio 3 - Cuotas con tope
+
+**Punto como aparece en el script:**
+
+> Un estudiante debe 1.200.000 pesos y abona 180.000 mensuales. Calcule en cuántos meses termina de pagar, con un tope de 24 meses para evitar bucles infinitos. Imprima el saldo restante en cada mes.  
+> Pista: `WHILE` con dos condiciones, o `LOOP` con dos `EXIT WHEN`.  
+> Logrado si: el bucle termina en 7 meses y el último abono es parcial.
+
+#### Script que lo soluciona
+
+```sql
+SET SERVEROUTPUT ON;
+
+DECLARE
+  v_saldo     NUMBER := 1200000;
+  v_abono     CONSTANT NUMBER := 180000;
+  v_mes       PLS_INTEGER := 0;
+  v_pago_mes  NUMBER;
+  v_tope      CONSTANT PLS_INTEGER := 24;
+BEGIN
+  WHILE v_saldo > 0 AND v_mes < v_tope
+  LOOP
+    v_mes := v_mes + 1;
+
+    IF v_saldo >= v_abono THEN
+      v_pago_mes := v_abono;
+    ELSE
+      v_pago_mes := v_saldo;
+    END IF;
+
+    v_saldo := v_saldo - v_pago_mes;
+
+    DBMS_OUTPUT.PUT_LINE(
+      'Mes ' || v_mes ||
+      ': pago ' || TO_CHAR(v_pago_mes, 'FM999G999G999') ||
+      ', saldo ' || TO_CHAR(v_saldo, 'FM999G999G999')
+    );
+  END LOOP;
+
+  IF v_saldo = 0 THEN
+    DBMS_OUTPUT.PUT_LINE(
+      'Deuda cancelada en ' || v_mes || ' meses.'
+    );
+  ELSE
+    DBMS_OUTPUT.PUT_LINE(
+      'El tope de ' || v_tope ||
+      ' meses impidio cancelar la deuda. Saldo: ' ||
+      TO_CHAR(v_saldo, 'FM999G999G999')
+    );
+  END IF;
+END;
+/
+```
+
+#### Qué hace
+
+Calcula cuánto se paga cada mes. Hasta el sexto mes, cada abono es de 180.000. En el séptimo mes paga únicamente los 120.000 restantes y deja el saldo en cero.
+
+El `WHILE` termina antes si después de 24 meses todavía queda deuda.
+
+#### Cómo lo pensé
+
+Primero decidí si el saldo era suficiente para cobrar el abono completo. Si lo era, restaba 180.000; si no, restaba exactamente el saldo. Así el último abono pudo ser parcial.
+
+Agregué el contador de meses a la condición del `WHILE` para evitar un bucle infinito si el saldo no alcanza a cancelarse.
+
+#### Qué aprendí
+
+- Un `WHILE` puede tener más de una condición.
+- Cuando una deuda alcanza un límite menor que el abono normal, conviene ajustar el pago al saldo restante.
+- El límite de iteraciones es una protección importante frente a bucles que no pueden llegar a su condición de salida.
+- Una línea por iteración permite verificar paso a paso cómo cambia el saldo.
+
+### Ejercicio 4 - Tabla de multiplicar con saltos
+
+**Punto como aparece en el script:**
+
+> Imprima la tabla del 7 del 1 al 20, omitiendo los múltiplos de 3 y deteniendo el bucle cuando el producto supere 100.  
+> Pista: `CONTINUE WHEN` y `EXIT WHEN` en el mismo bucle.  
+> Logrado si: la última línea impresa es `7 x 14 = 98`.
+
+#### Script que lo soluciona
+
+```sql
+SET SERVEROUTPUT ON;
+
+DECLARE
+  v_producto NUMBER;
+BEGIN
+  <<tabla>>
+  FOR i IN 1 .. 20
+  LOOP
+    CONTINUE tabla WHEN MOD(i, 3) = 0;
+
+    v_producto := 7 * i;
+
+    EXIT tabla WHEN v_producto > 100;
+
+    DBMS_OUTPUT.PUT_LINE(
+      '7 x ' || i || ' = ' || v_producto
+    );
+  END LOOP tabla;
+END;
+/
+```
+
+#### Qué hace
+
+Recorre los números del 1 al 20. Omite 3, 6, 9, 12, 15 y 18. Además, sale del bucle antes de imprimir el producto 105 correspondiente a 15, pero ese ya había sido omitido por ser múltiplo de 3. La última línea válida es `7 x 14 = 98`.
+
+#### Cómo lo pensé
+
+Primero usé `CONTINUE` para no calcular ni imprimir los múltiplos de 3. Después calculé el producto y usé `EXIT` para detener el recorrido si supera 100. En un `FOR`, Oracle controla el índice, por lo que no hay riesgo de olvidar incrementarlo.
+
+#### Qué aprendí
+
+- `CONTINUE WHEN` termina inmediatamente la iteración actual.
+- `EXIT WHEN` termina el bucle completo.
+- Las condiciones pueden combinarse para aplicar varios controles de flujo en un mismo recorrido.
+- `MOD(i, 3) = 0` identifica los múltiplos de 3.
+- Oracle controla el índice de un `FOR`, por lo que `CONTINUE` no genera el bucle infinito que podría ocurrir dentro de un `LOOP` básico.
+
+### Ejercicio 5 - Reescritura
+
+**Punto como aparece en el script:**
+
+> Tome el bloque del PASO 2 y reescriba la cascada de `IF THEN ELSIF` como una sola expresión `CASE` asignada a la variable `v_nivel`.  
+> Pista: la expresión `CASE` cierra con `END`, no con `END CASE`.  
+> Logrado si: el resultado es idéntico para las notas 4.2, 3.0 y 2.5.
+
+#### Script que lo soluciona
+
+```sql
+SET SERVEROUTPUT ON;
+
+DECLARE
+  v_nivel VARCHAR2(10);
+BEGIN
+  FOR v_nota IN (
+    SELECT 4.2 AS nota FROM dual UNION ALL
+    SELECT 3.0 FROM dual UNION ALL
+    SELECT 2.5 FROM dual
+  ) LOOP
+    v_nivel := CASE
+      WHEN v_nota.nota >= 4 THEN 'ALTO'
+      WHEN v_nota.nota >= 3 THEN 'MEDIO'
+      ELSE 'BAJO'
+    END;
+
+    DBMS_OUTPUT.PUT_LINE(
+      'Nota ' || v_nota.nota || ' -> ' || v_nivel
+    );
+  END LOOP;
+END;
+/
+```
+
+#### Qué hace
+
+Convierte tres notas en niveles usando una expresión `CASE`. La misma nota siempre produce el mismo nivel que la cascada original de `IF THEN ELSIF`.
+
+#### Cómo lo pensé
+
+Conservé el orden de las condiciones: primero las notas mayores o iguales a 4 y después las mayores o iguales a 3. El resultado se asigna directamente a `v_nivel`, por eso debe usarse `END`, no `END CASE`.
+
+#### Qué aprendí
+
+- Una expresión `CASE` se usa cuando las ramas devuelven valores.
+- Una sentencia `CASE` se usa cuando cada rama ejecuta acciones o asignaciones completas.
+- Una expresión `CASE` asignada a una variable tiene esta forma: `variable := CASE ... END;`.
+- La expresión `CASE` puede expresar la misma lógica que una cascada `IF / ELSIF` de forma más compacta.
+
+
 ### Módulo 2: Funciones almacenadas
 
 #### Descripción
@@ -1728,6 +2004,406 @@ SELECT object_name, status FROM user_objects
 -- DROP TABLE fn_programa PURGE;
 --------------------------------------------------------------------------------
 ```
+## Ejercicios propuestos - Módulo 2: Funciones y paquetes
+
+### Ejercicio 1 - Función de formato
+
+**Punto como aparece en el script:**
+
+> Escriba `FN_NOMBRE_CORTO` que reciba el nombre completo y devuelva el primer nombre y la inicial del primer apellido. Por ejemplo: `"Ana M."`.
+
+#### Script que lo soluciona
+
+```sql
+CREATE OR REPLACE FUNCTION fn_nombre_corto (
+  p_nombre_completo IN VARCHAR2
+)
+RETURN VARCHAR2
+IS
+  v_nombre_trim    VARCHAR2(40);
+  v_primer_nombre  VARCHAR2(40);
+  v_primer_apellido VARCHAR2(40);
+  v_posicion_espacio NUMBER;
+BEGIN
+  v_nombre_trim := TRIM(p_nombre_completo);
+
+  v_posicion_espacio := INSTR(v_nombre_trim, ' ');
+
+  IF v_posicion_espacio = 0 THEN
+    RETURN v_nombre_trim;
+  END IF;
+
+  v_primer_nombre := SUBSTR(
+    v_nombre_trim,
+    1,
+    v_posicion_espacio - 1
+  );
+
+  v_primer_apellido := SUBSTR(
+    v_nombre_trim,
+    v_posicion_espacio + 1
+  );
+
+  v_posicion_espacio := INSTR(v_primer_apellido, ' ');
+
+  IF v_posicion_espacio > 0 THEN
+    v_primer_apellido := SUBSTR(
+      v_primer_apellido,
+      1,
+      v_posicion_espacio - 1
+    );
+  END IF;
+
+  RETURN v_primer_nombre || ' ' ||
+         SUBSTR(v_primer_apellido, 1, 1) || '.';
+END fn_nombre_corto;
+/
+SHOW ERRORS
+```
+
+#### Prueba
+
+```sql
+SELECT nombre,
+       fn_nombre_corto(nombre) AS nombre_corto
+FROM fn_estudiante;
+```
+
+#### Qué hace
+
+Recibe un nombre completo, elimina los espacios externos con `TRIM`, separa el primer nombre y obtiene la inicial del primer apellido.
+
+#### Cómo lo pensé
+
+Primero utilicé `TRIM` para normalizar el contenido recibido. Después busqué el primer espacio con `INSTR` y utilicé `SUBSTR` para obtener el primer nombre. Finalmente, busqué el segundo espacio para asegurar que solo se tome el primer apellido, incluso cuando el nombre contiene varios apellidos o espacios internos.
+
+#### Qué aprendí
+
+- `TRIM` elimina espacios al inicio y al final.
+- `INSTR` permite encontrar la posición de un carácter o texto.
+- `SUBSTR` permite extraer una parte de una cadena.
+- Las funciones deben comenzar por `fn_` y usar solo datos compatibles con SQL si pretenden invocarse desde una consulta.
+
+### Ejercicio 2 - Función con consulta interna
+
+**Punto como aparece en el script:**
+
+> Escriba `FN_CANT_ESTUDIANTES` que reciba un id de programa y devuelva cuántos estudiantes tiene. Cuando el programa no tenga estudiantes debe devolver `0`, no `NULL`.
+
+#### Script que lo soluciona
+
+```sql
+CREATE OR REPLACE FUNCTION fn_cant_estudiantes (
+  p_id_programa IN fn_estudiante.id_programa%TYPE
+)
+RETURN NUMBER
+IS
+  v_cantidad NUMBER;
+BEGIN
+  SELECT COUNT(*)
+  INTO v_cantidad
+  FROM fn_estudiante
+  WHERE id_programa = p_id_programa;
+
+  RETURN NVL(v_cantidad, 0);
+END fn_cant_estudiantes;
+/
+SHOW ERRORS
+```
+
+#### Prueba
+
+```sql
+SELECT id_programa,
+       fn_cant_estudiantes(id_programa) AS cantidad
+FROM fn_programa
+ORDER BY id_programa;
+
+SELECT SUM(fn_cant_estudiantes(id_programa)) AS total_estudiantes
+FROM fn_programa;
+```
+
+#### Qué hace
+
+Cuenta cuántos estudiantes tienen asignado el id de programa recibido. `COUNT(*)` siempre devuelve un número, incluso si no hay filas coincidentes, por lo que utiliza `0` en los programas vacíos.
+
+#### Cómo lo pensé
+
+El ejercicio indica que `COUNT` no levanta `NO_DATA_FOUND`, así que no fue necesario capturar esa excepción. Usé `NVL` como protección adicional para garantizar que la función nunca devuelva `NULL` si el resultado inesperadamente llegara a ser nulo.
+
+#### Qué aprendí
+
+- `COUNT(*)` devuelve `0` cuando no encuentra filas.
+- Una consulta que devuelve una agregación puede asignarse con `SELECT ... INTO`.
+- `NVL` puede garantizar un valor por defecto.
+- Una función puede consultar tablas internas y transformarse en una operación reutilizable.
+
+### Ejercicio 3 - Función invocable desde SQL
+
+**Punto como aparece en el script:**
+
+> Escriba `FN_CLASIFICA_PROMEDIO` que devuelva `EXCELENTE` para promedios de 4.5 o más, `BUENO` de 3.5 a 4.49, `ACEPTABLE` de 3.0 a 3.49 e `INSUFICIENTE` para valores menores.
+
+#### Script que lo soluciona
+
+```sql
+CREATE OR REPLACE FUNCTION fn_clasifica_promedio (
+  p_promedio IN NUMBER
+)
+RETURN VARCHAR2
+IS
+BEGIN
+  RETURN CASE
+    WHEN p_promedio >= 4.5 THEN 'EXCELENTE'
+    WHEN p_promedio >= 3.5 THEN 'BUENO'
+    WHEN p_promedio >= 3.0 THEN 'ACEPTABLE'
+    ELSE 'INSUFICIENTE'
+  END;
+END fn_clasifica_promedio;
+/
+SHOW ERRORS
+```
+
+#### Uso dentro de una consulta
+
+```sql
+SELECT fn_clasifica_promedio(promedio) AS clasificacion,
+       COUNT(*) AS cantidad
+FROM fn_estudiante
+GROUP BY fn_clasifica_promedio(promedio)
+ORDER BY clasificacion;
+```
+
+#### Qué hace
+
+Recibe un promedio numérico y devuelve una categoría textual. Después puede usarse dentro de `SELECT` y `GROUP BY`.
+
+#### Cómo lo pensé
+
+Usé una expresión `CASE`, porque cada condición devuelve directamente un texto y la función debe retornar ese texto. Las condiciones están ordenadas de mayor a menor para que no sean necesarias comparaciones adicionales entre límites.
+
+#### Qué aprendí
+
+- Una función puede usarse dentro de SQL si recibe parámetros `IN` y utiliza tipos compatibles.
+- No se debe usar `BOOLEAN` como retorno cuando se quiere invocar la función desde una consulta SQL.
+- Una expresión `CASE` permite clasificar valores sin usar bloques `IF` consecutivos.
+- Una función puede formar parte de `GROUP BY`, pero Oracle exige que la expresión utilizada sea determinable por la consulta.
+
+### Ejercicio 4 - Diagnóstico
+
+**Punto como aparece en el script:**
+
+> Cree a propósito una función que referencie una columna inexistente. Sin mirar el editor, consulte `USER_ERRORS`, ubique el error y corríjalo.
+
+#### Paso 1 - Crear la función con error
+
+```sql
+CREATE OR REPLACE FUNCTION fn_error_demo (
+  p_id_estudiante IN NUMBER
+)
+RETURN VARCHAR2
+IS
+  v_nombre fn_estudiante.nombre%TYPE;
+BEGIN
+  SELECT nombre_inexistente
+  INTO v_nombre
+  FROM fn_estudiante
+  WHERE id_estudiante = p_id_estudiante;
+
+  RETURN v_nombre;
+END fn_error_demo;
+/
+```
+
+#### Paso 2 - Ubicar el error
+
+```sql
+SELECT name,
+       type,
+       line,
+       position,
+       text
+FROM user_errors
+WHERE name = 'FN_ERROR_DEMO'
+ORDER BY sequence;
+```
+
+#### Paso 3 - Corregir la función
+
+```sql
+CREATE OR REPLACE FUNCTION fn_error_demo (
+  p_id_estudiante IN NUMBER
+)
+RETURN VARCHAR2
+IS
+  v_nombre fn_estudiante.nombre%TYPE;
+BEGIN
+  SELECT nombre
+  INTO v_nombre
+  FROM fn_estudiante
+  WHERE id_estudiante = p_id_estudiante;
+
+  RETURN v_nombre;
+END fn_error_demo;
+/
+```
+
+#### Verificación
+
+```sql
+SELECT object_name,
+       status
+FROM user_objects
+WHERE object_name = 'FN_ERROR_DEMO';
+```
+
+#### Qué hace
+
+La primera versión contiene deliberadamente una columna que no existe. `USER_ERRORS` permite consultar su nombre, tipo, línea, posición y descripción antes de corregirla.
+
+#### Cómo lo pensé
+
+Priméro utilicé `CREATE OR REPLACE FUNCTION` para conservar el nombre del objeto con la definición incorrecta. Después consulté `USER_ERRORS`, filtrando por `NAME` y ordenando por `SEQUENCE`, que permite reconstruir el orden del diagnóstico.
+
+#### Qué aprendí
+
+- Los errores de compilación pueden consultarse en `USER_ERRORS`.
+- `LINE` identifica la línea y `POSITION` identifica la posición del problema.
+- Oracle puede conservar una función creada previamente aunque su nueva versión falle.
+- Un objeto inválido puede recompilarse al corregir su código y volver a crearla con `CREATE OR REPLACE`.
+
+### Ejercicio 5 - Empaquetar
+
+**Punto como aparece en el script:**
+
+> Mueva `FN_LIMPIA_NOMBRE` y la función del ejercicio 1 al paquete `PK_NOTAS`. Agregue comentarios que documenten el contrato de las funciones en la especificación. Las invocaciones deben seguir funcionando con el prefijo del paquete y todo debe quedar válido.
+
+#### Supuesto del ejemplo
+
+Este ejemplo utiliza el nombre `FN_NOMBRE_CORTO` creado en el ejercicio 1. Para hacerlo público dentro del paquete, se declara y se implementa con el prefijo `PK_NOTAS`.
+
+#### Especificación del paquete
+
+```sql
+CREATE OR REPLACE PACKAGE pk_notas
+IS
+  /*
+   Contrato: recibe un nombre completo, elimina espacios externos y devuelve
+   el primer nombre junto con la inicial del primer apellido.
+  */
+  FUNCTION fn_nombre_corto (
+    p_nombre_completo IN VARCHAR2
+  )
+  RETURN VARCHAR2;
+
+  /*
+   Contrato: recibe el nombre completo y devuelve una versión limpia.
+   Elimina espacios al inicio y al final.
+  */
+  FUNCTION fn_limpia_nombre (
+    p_nombre_completo IN VARCHAR2
+  )
+  RETURN VARCHAR2;
+END pk_notas;
+/
+SHOW ERRORS
+```
+
+#### Cuerpo del paquete
+
+```sql
+CREATE OR REPLACE PACKAGE BODY pk_notas
+IS
+  FUNCTION fn_limpia_nombre (
+    p_nombre_completo IN VARCHAR2
+  )
+  RETURN VARCHAR2
+  IS
+  BEGIN
+    RETURN TRIM(p_nombre_completo);
+  END fn_limpia_nombre;
+
+  FUNCTION fn_nombre_corto (
+    p_nombre_completo IN VARCHAR2
+  )
+  RETURN VARCHAR2
+  IS
+    v_nombre_limpio VARCHAR2(40);
+    v_posicion_espacio NUMBER;
+    v_primer_nombre VARCHAR2(40);
+    v_primer_apellido VARCHAR2(40);
+  BEGIN
+    v_nombre_limpio := fn_limpia_nombre(p_nombre_completo);
+    v_posicion_espacio := INSTR(v_nombre_limpio, ' ');
+
+    IF v_posicion_espacio = 0 THEN
+      RETURN v_nombre_limpio;
+    END IF;
+
+    v_primer_nombre := SUBSTR(
+      v_nombre_limpio,
+      1,
+      v_posicion_espacio - 1
+    );
+
+    v_primer_apellido := SUBSTR(
+      v_nombre_limpio,
+      v_posicion_espacio + 1
+    );
+
+    v_posicion_espacio := INSTR(v_primer_apellido, ' ');
+
+    IF v_posicion_espacio > 0 THEN
+      v_primer_apellido := SUBSTR(
+        v_primer_apellido,
+        1,
+        v_posicion_espacio - 1
+      );
+    END IF;
+
+    RETURN v_primer_nombre || ' ' ||
+           SUBSTR(v_primer_apellido, 1, 1) || '.';
+  END fn_nombre_corto;
+END pk_notas;
+/
+SHOW ERRORS
+```
+
+#### Recompilar y verificar
+
+```sql
+ALTER PACKAGE pk_notas COMPILE;
+ALTER PACKAGE pk_notas COMPILE BODY;
+
+SELECT nombre,
+       pk_notas.fn_nombre_corto(nombre) AS nombre_corto
+FROM fn_estudiante;
+
+SELECT object_name,
+       object_type,
+       status
+FROM user_objects
+WHERE object_name = 'PK_NOTAS'
+   OR object_name LIKE 'FN%';
+```
+
+#### Qué hace
+
+La especificación declara las funciones públicas. El cuerpo implementa sus operaciones y permite que una función del paquete reutilice otra. El prefijo `PK_NOTAS` permite invocarlas desde SQL y PL/SQL.
+
+#### Cómo lo pensé
+
+Primero definí las funciones públicas en la especificación, porque solo lo declarado allí puede invocarse desde fuera del paquete. Después implementé ambas funciones en el cuerpo. Hice que `FN_NOMBRE_CORTO` utilizara `FN_LIMPIA_NOMBRE`, de manera que la limpieza del dato tenga una sola implementación.
+
+#### Qué aprendí
+
+- Un paquete separa la interfaz pública de su implementación.
+- Primero se crea la especificación y después el cuerpo.
+- Las funciones públicas se invocan como `pk_notas.fn_nombre_corto(...)`.
+- `ALTER PACKAGE ... COMPILE BODY` recompila únicamente el cuerpo.
+- El diccionario permite comprobar si la especificación y el cuerpo quedaron válidos.
+
+
 
 ### Módulo 3: Procedimientos almacenados
 
