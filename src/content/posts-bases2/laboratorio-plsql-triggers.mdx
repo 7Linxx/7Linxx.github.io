@@ -1,0 +1,410 @@
+---
+title: "Laboratorio PL/SQL - Disparadores (Triggers)"
+author: "Luna Calderón"
+description: "Laboratorio de Bases de Datos 2 sobre disparadores en Oracle 19c con copias del esquema HR: BEFORE y AFTER, cláusula WHEN, orden de disparo, error de tabla mutante resuelto con un disparador compuesto, COMMIT dentro de un trigger e INSTEAD OF sobre una vista."
+tags: ["bases2", "PL/SQL", "Oracle", "Triggers", "Laboratorio"]
+publishDate: 2026-11-28
+---
+
+## Introducción
+
+En este laboratorio quise entender los disparadores de PL/SQL a fondo, a punta de prueba y error: escribir cada trigger, provocar el error que suele aparecer, leer el mensaje de Oracle y corregirlo. Trabajé en Oracle SQL Developer sobre Oracle Database 19c, con copias de las tablas `EMPLOYEES` y `DEPARTMENTS` del esquema HR (con prefijo `LT_`) para no dañar los datos originales.
+
+La idea del laboratorio es que cada paso responda una pregunta concreta: cuándo conviene `BEFORE` y cuándo `AFTER`, por qué la cláusula `WHEN` no lleva dos puntos, en qué orden se disparan los triggers, por qué aparece la tabla mutante, por qué un trigger no puede hacer `COMMIT` y cómo se actualiza una vista que no se deja.
+
+## Enunciado
+
+Construir sobre HR un conjunto de disparadores con un caso de empleados y departamentos, probando cada uno con un caso que funciona y uno que debe fallar:
+
+- Completar datos al insertar un empleado (`BEFORE INSERT`).
+- Auditar los cambios de salario, solo cuando el valor realmente cambia (`AFTER UPDATE` con `WHEN`).
+- Impedir que el salario baje (`RAISE_APPLICATION_ERROR`).
+- Observar el orden de disparo entre sentencia y fila.
+- Limitar el número de empleados por departamento: primero con un trigger que falla (tabla mutante) y luego con un `COMPOUND TRIGGER`.
+- Provocar el error de `COMMIT` dentro de un trigger y corregirlo con una transacción autónoma.
+- Hacer actualizable una vista con agrupación (`INSTEAD OF`).
+- Consultar el diccionario de datos y activar o desactivar triggers.
+
+## Desarrollo
+
+### Paso 0: preparación
+
+Creé las copias `LT_EMPLOYEE` y `LT_DEPARTAMENTO` desde `hr.employees` y `hr.departments`, con su llave primaria, y agregué a los departamentos una columna `max_empleados` (el departamento 90 quedó con un máximo de 4 y hoy tiene 3 empleados). También creé una tabla de auditoría de salarios, una tabla de log, una secuencia y un procedimiento de log con transacción autónoma que uso en el paso 7. El bloque inicial elimina los objetos de ejecuciones anteriores para poder repetir el laboratorio.
+
+```sql
+BEGIN
+  FOR r IN (SELECT trigger_name FROM user_triggers
+             WHERE trigger_name LIKE 'LT\_%' ESCAPE '\') LOOP
+    EXECUTE IMMEDIATE 'DROP TRIGGER ' || r.trigger_name;
+  END LOOP;
+  FOR r IN (SELECT view_name FROM user_views WHERE view_name = 'LT_V_RESUMEN_DEPTO') LOOP
+    EXECUTE IMMEDIATE 'DROP VIEW ' || r.view_name;
+  END LOOP;
+  FOR r IN (SELECT table_name FROM user_tables
+             WHERE table_name IN ('LT_EMPLOYEE','LT_DEPARTAMENTO','LT_AUDITORIA_SAL','LT_LOG')) LOOP
+    EXECUTE IMMEDIATE 'DROP TABLE ' || r.table_name || ' CASCADE CONSTRAINTS PURGE';
+  END LOOP;
+  FOR r IN (SELECT object_name, object_type FROM user_objects
+             WHERE object_name IN ('LT_SEQ_EMP','LT_PR_LOG')) LOOP
+    EXECUTE IMMEDIATE 'DROP ' || r.object_type || ' ' || r.object_name;
+  END LOOP;
+END;
+/
+
+CREATE TABLE lt_employee AS
+  SELECT employee_id, first_name, last_name, email, hire_date, job_id, salary, department_id
+    FROM hr.employees;
+ALTER TABLE lt_employee ADD CONSTRAINT pk_lt_emp PRIMARY KEY (employee_id);
+
+CREATE TABLE lt_departamento AS
+  SELECT department_id, department_name, manager_id FROM hr.departments;
+ALTER TABLE lt_departamento ADD CONSTRAINT pk_lt_dep PRIMARY KEY (department_id);
+ALTER TABLE lt_departamento ADD (max_empleados NUMBER);
+UPDATE lt_departamento SET max_empleados = 4 WHERE department_id = 90;  -- hoy tiene 3 empleados
+
+CREATE TABLE lt_auditoria_sal (
+  fecha        TIMESTAMP,
+  usuario      VARCHAR2(30),
+  employee_id  NUMBER,
+  sal_anterior NUMBER,
+  sal_nuevo    NUMBER,
+  variacion    NUMBER
+);
+
+CREATE TABLE lt_log (
+  fecha   TIMESTAMP,
+  origen  VARCHAR2(40),
+  mensaje VARCHAR2(200)
+);
+
+CREATE SEQUENCE lt_seq_emp START WITH 1000;
+
+-- procedimiento de log con transaccion autonoma (se usa en el paso 7)
+CREATE OR REPLACE PROCEDURE lt_pr_log (p_origen IN VARCHAR2, p_mensaje IN VARCHAR2)
+IS
+  PRAGMA AUTONOMOUS_TRANSACTION;
+BEGIN
+  INSERT INTO lt_log (fecha, origen, mensaje) VALUES (SYSTIMESTAMP, p_origen, p_mensaje);
+  COMMIT;
+END lt_pr_log;
+/
+COMMIT;
+
+SELECT COUNT(*) AS empleados FROM lt_employee;                       -- 107
+SELECT COUNT(*) AS en_depto_90 FROM lt_employee WHERE department_id = 90;  -- 3
+```
+
+### Paso 1: BEFORE INSERT de fila para completar valores
+
+El trigger completa el id desde la secuencia si llega nulo, normaliza el correo a mayúsculas sin espacios y pone la fecha de contratación si no viene. Es `BEFORE` porque el cambio en `:NEW` solo tiene efecto antes de que la fila se escriba; en un `AFTER` ya sería tarde. Al insertar un empleado con id y fecha nulos y el correo `'  lgomez '`, quedó con id 1000, correo `LGOMEZ` y la fecha de hoy.
+
+```sql
+CREATE OR REPLACE TRIGGER lt_emp_bi
+BEFORE INSERT ON lt_employee
+FOR EACH ROW
+BEGIN
+  IF :NEW.employee_id IS NULL THEN
+    :NEW.employee_id := lt_seq_emp.NEXTVAL;
+  END IF;
+  :NEW.email     := UPPER(TRIM(:NEW.email));
+  :NEW.hire_date := NVL(:NEW.hire_date, SYSDATE);
+END;
+/
+SHOW ERRORS
+
+INSERT INTO lt_employee (employee_id, first_name, last_name, email, hire_date, job_id, salary, department_id)
+VALUES (NULL, 'Laura', 'Gomez', '  lgomez ', NULL, 'IT_PROG', 5000, 60);
+
+SELECT employee_id, email, TO_CHAR(hire_date,'YYYY-MM-DD') AS hire_date
+  FROM lt_employee WHERE last_name = 'Gomez';
+ROLLBACK;
+```
+
+### Paso 2: AFTER UPDATE con WHEN para auditar solo cambios reales
+
+La auditoría va en un `AFTER UPDATE OF salary` porque se registra una vez el cambio ya ocurrió, y es de fila para tener `:OLD` y `:NEW`. La cláusula `WHEN` decide si el trigger se dispara, y ahí `NEW` y `OLD` se escriben **sin** los dos puntos; dentro del cuerpo sí llevan los dos puntos. Un `UPDATE` que deja el salario igual no generó ninguna fila de auditoría, y subirle 600 al empleado 103 registró 9.000 a 9.600 con una variación de 6,67 %.
+
+```sql
+CREATE OR REPLACE TRIGGER lt_emp_au_salario
+AFTER UPDATE OF salary ON lt_employee
+FOR EACH ROW
+WHEN (NEW.salary <> OLD.salary)
+BEGIN
+  INSERT INTO lt_auditoria_sal (fecha, usuario, employee_id, sal_anterior, sal_nuevo, variacion)
+  VALUES (SYSTIMESTAMP, USER, :OLD.employee_id, :OLD.salary, :NEW.salary,
+          ROUND((:NEW.salary - :OLD.salary) / NULLIF(:OLD.salary, 0) * 100, 2));
+END;
+/
+SHOW ERRORS
+
+UPDATE lt_employee SET salary = salary WHERE employee_id = 103;        -- mismo valor
+SELECT COUNT(*) AS filas_auditoria FROM lt_auditoria_sal;              -- 0
+
+UPDATE lt_employee SET salary = salary + 600 WHERE employee_id = 103;  -- cambio real
+SELECT employee_id, sal_anterior, sal_nuevo, variacion FROM lt_auditoria_sal;  -- 9000 -> 9600, 6.67
+ROLLBACK;
+```
+
+### Paso 3: regla de negocio con RAISE_APPLICATION_ERROR
+
+Este trigger impide bajar un salario. Lo hice `BEFORE` para cortar la operación antes de escribir y con `WHEN (NEW.salary < OLD.salary)` para que solo se ejecute cuando hay una baja. Al intentar restarle 500 al empleado 103 salió el error ORA-20100 con mi mensaje, y la tabla de auditoría quedó vacía: como el `BEFORE` falló, nunca se llegó al `AFTER` de la auditoría.
+
+```sql
+CREATE OR REPLACE TRIGGER lt_emp_bu_baja
+BEFORE UPDATE OF salary ON lt_employee
+FOR EACH ROW
+WHEN (NEW.salary < OLD.salary)
+BEGIN
+  RAISE_APPLICATION_ERROR(-20100,
+    'No se puede bajar el salario del empleado ' || :OLD.employee_id ||
+    ' (de ' || :OLD.salary || ' a ' || :NEW.salary || ')');
+END;
+/
+SHOW ERRORS
+
+UPDATE lt_employee SET salary = salary - 500 WHERE employee_id = 103;  -- ORA-20100
+SELECT COUNT(*) AS filas_auditoria FROM lt_auditoria_sal;              -- 0: el BEFORE corto antes del AFTER
+ROLLBACK;
+```
+
+### Paso 4: orden de disparo entre sentencia y fila
+
+Creé cuatro triggers que solo imprimen un mensaje: `BEFORE` de sentencia, `BEFORE` de fila, `AFTER` de fila y `AFTER` de sentencia. Un `UPDATE` sobre los 3 empleados del departamento 90 mostró que los de sentencia salen **una sola vez** y los de fila **una vez por cada fila afectada** (1 + 3 + 3 + 1 mensajes). Después los desactivé con `ALTER TRIGGER ... DISABLE` para que no ensuciaran la salida de los pasos siguientes.
+
+```sql
+CREATE OR REPLACE TRIGGER lt_orden_bs
+BEFORE UPDATE ON lt_employee
+BEGIN
+  DBMS_OUTPUT.PUT_LINE('1. BEFORE de SENTENCIA');
+END;
+/
+CREATE OR REPLACE TRIGGER lt_orden_br
+BEFORE UPDATE ON lt_employee FOR EACH ROW
+BEGIN
+  DBMS_OUTPUT.PUT_LINE('2. BEFORE de FILA - empleado ' || :OLD.employee_id);
+END;
+/
+CREATE OR REPLACE TRIGGER lt_orden_ar
+AFTER UPDATE ON lt_employee FOR EACH ROW
+BEGIN
+  DBMS_OUTPUT.PUT_LINE('3. AFTER de FILA  - empleado ' || :OLD.employee_id);
+END;
+/
+CREATE OR REPLACE TRIGGER lt_orden_as
+AFTER UPDATE ON lt_employee
+BEGIN
+  DBMS_OUTPUT.PUT_LINE('4. AFTER de SENTENCIA');
+END;
+/
+
+UPDATE lt_employee SET salary = salary + 1 WHERE department_id = 90;  -- toca 3 filas
+ROLLBACK;
+
+ALTER TRIGGER lt_orden_bs DISABLE;
+ALTER TRIGGER lt_orden_br DISABLE;
+ALTER TRIGGER lt_orden_ar DISABLE;
+ALTER TRIGGER lt_orden_as DISABLE;
+```
+
+### Paso 5: [ERROR PROVOCADO] tabla mutante
+
+Quise limitar el tamaño de cada departamento con un trigger de fila que cuenta los empleados del departamento destino. Compila sin problema, pero al mover al empleado 103 al departamento 90 falla con **ORA-04091**: la tabla `LT_EMPLOYEE` está mutando. No es un defecto de Oracle: un trigger de fila no puede leer la misma tabla que lo disparó porque vería un estado intermedio, a medio cambiar.
+
+```sql
+CREATE OR REPLACE TRIGGER lt_tope_depto_mal
+BEFORE UPDATE OF department_id ON lt_employee
+FOR EACH ROW
+DECLARE
+  v_total NUMBER;
+  v_max   NUMBER;
+BEGIN
+  SELECT COUNT(*) INTO v_total
+    FROM lt_employee WHERE department_id = :NEW.department_id;   -- lee la tabla que se modifica
+
+  SELECT max_empleados INTO v_max
+    FROM lt_departamento WHERE department_id = :NEW.department_id;
+
+  IF v_max IS NOT NULL AND v_total >= v_max THEN
+    RAISE_APPLICATION_ERROR(-20101, 'Departamento lleno: ' || :NEW.department_id);
+  END IF;
+END;
+/
+SHOW ERRORS
+
+UPDATE lt_employee SET department_id = 90 WHERE employee_id = 103;    -- ORA-04091
+ROLLBACK;
+
+DROP TRIGGER lt_tope_depto_mal;
+```
+
+### Paso 6: el disparador compuesto resuelve el caso
+
+Reescribí la misma regla como `COMPOUND TRIGGER`. En `AFTER EACH ROW` solo recolecto los departamentos afectados en una colección, sin consultar la tabla, y en `AFTER STATEMENT`, cuando la tabla ya terminó de cambiar, cuento los empleados y comparo con el máximo. Mover al empleado 103 al departamento 90 pasó (3 a 4), moverle el 104 falló con mi error ORA-20101 (5 para un máximo de 4) y, cuando intenté mover los dos en una sola sentencia, falló y la sentencia se revirtió completa: el departamento quedó con sus 3 empleados.
+
+```sql
+CREATE OR REPLACE TRIGGER lt_tope_depto
+FOR INSERT OR UPDATE OF department_id ON lt_employee
+COMPOUND TRIGGER
+
+  TYPE t_deptos IS TABLE OF NUMBER INDEX BY PLS_INTEGER;
+  v_afectados t_deptos;                         -- se comparte entre las secciones
+
+  AFTER EACH ROW IS
+  BEGIN
+    IF :NEW.department_id IS NOT NULL THEN
+      v_afectados(:NEW.department_id) := 1;     -- solo recolecta, no consulta
+    END IF;
+  END AFTER EACH ROW;
+
+  AFTER STATEMENT IS
+    v_idx   PLS_INTEGER;
+    v_total NUMBER;
+    v_max   NUMBER;
+  BEGIN
+    v_idx := v_afectados.FIRST;
+    WHILE v_idx IS NOT NULL LOOP
+      SELECT COUNT(*) INTO v_total FROM lt_employee WHERE department_id = v_idx;
+
+      BEGIN
+        SELECT max_empleados INTO v_max FROM lt_departamento WHERE department_id = v_idx;
+      EXCEPTION
+        WHEN NO_DATA_FOUND THEN v_max := NULL;
+      END;
+
+      IF v_max IS NOT NULL AND v_total > v_max THEN
+        RAISE_APPLICATION_ERROR(-20101,
+          'Departamento ' || v_idx || ' excedido: ' || v_total || ' empleados para un maximo de ' || v_max);
+      END IF;
+      v_idx := v_afectados.NEXT(v_idx);
+    END LOOP;
+  END AFTER STATEMENT;
+
+END lt_tope_depto;
+/
+SHOW ERRORS
+
+UPDATE lt_employee SET department_id = 90 WHERE employee_id = 103;               -- 3 -> 4: pasa
+SELECT COUNT(*) AS en_depto_90 FROM lt_employee WHERE department_id = 90;        -- 4
+UPDATE lt_employee SET department_id = 90 WHERE employee_id = 104;               -- 4 -> 5: ORA-20101
+ROLLBACK;
+
+UPDATE lt_employee SET department_id = 90 WHERE employee_id IN (103, 104);       -- ORA-20101 (3 + 2 = 5)
+SELECT COUNT(*) AS en_depto_90 FROM lt_employee WHERE department_id = 90;        -- 3: la sentencia se revirtio completa
+ROLLBACK;
+```
+
+### Paso 7: [ERROR PROVOCADO] COMMIT dentro de un disparador
+
+Hice un trigger `AFTER INSERT` que guarda un registro en el log y luego hace `COMMIT`. Compila, pero al insertar un empleado falla con **ORA-04092** (no se puede hacer `COMMIT` en un disparador), porque la transacción le pertenece a quien ejecutó el `INSERT`. Si el registro debe sobrevivir a un `ROLLBACK`, se aísla en un procedimiento con `PRAGMA AUTONOMOUS_TRANSACTION`. Con esa corrección, tras insertar un empleado y hacer `ROLLBACK`, el empleado desapareció pero la fila del log siguió ahí.
+
+```sql
+CREATE OR REPLACE TRIGGER lt_emp_mal_commit
+AFTER INSERT ON lt_employee
+FOR EACH ROW
+BEGIN
+  INSERT INTO lt_log (fecha, origen, mensaje)
+  VALUES (SYSTIMESTAMP, 'lt_emp_mal_commit', 'nuevo empleado ' || :NEW.employee_id);
+  COMMIT;
+END;
+/
+SHOW ERRORS
+
+INSERT INTO lt_employee (first_name, last_name, email, job_id, salary, department_id)
+VALUES ('Prueba', 'Commit', 'pcommit', 'IT_PROG', 5000, 60);                     -- ORA-04092
+ROLLBACK;
+
+DROP TRIGGER lt_emp_mal_commit;
+
+-- CORRECCION: el log se aisla en el procedimiento autonomo
+CREATE OR REPLACE TRIGGER lt_emp_ai_log
+AFTER INSERT ON lt_employee
+FOR EACH ROW
+BEGIN
+  lt_pr_log('lt_emp_ai_log', 'nuevo empleado ' || :NEW.employee_id);
+END;
+/
+SHOW ERRORS
+
+INSERT INTO lt_employee (first_name, last_name, email, job_id, salary, department_id)
+VALUES ('Prueba', 'Log', 'plog', 'IT_PROG', 5000, 60);
+ROLLBACK;
+
+SELECT COUNT(*) AS empleado_tras_rollback FROM lt_employee WHERE last_name = 'Log';  -- 0
+SELECT origen, mensaje FROM lt_log;                                                  -- 1 fila: el log sobrevivio
+```
+
+### Paso 8: INSTEAD OF para actualizar una vista
+
+Creé una vista con el resumen por departamento (número de empleados y salario promedio). Actualizar el nombre desde la vista falla con **ORA-01732**: la vista tiene `GROUP BY` y cada fila de la vista no corresponde a una sola fila de una tabla, así que Oracle no sabe qué cambiar. Con un trigger `INSTEAD OF UPDATE`, la misma sentencia funciona porque el trigger la traduce a un `UPDATE` sobre `LT_DEPARTAMENTO`.
+
+```sql
+CREATE OR REPLACE VIEW lt_v_resumen_depto AS
+SELECT d.department_id, d.department_name, d.max_empleados,
+       COUNT(e.employee_id)    AS total_empleados,
+       ROUND(AVG(e.salary), 2) AS salario_promedio
+  FROM lt_departamento d
+  LEFT JOIN lt_employee e ON e.department_id = d.department_id
+ GROUP BY d.department_id, d.department_name, d.max_empleados;
+
+-- [ERROR PROVOCADO] la vista tiene GROUP BY
+UPDATE lt_v_resumen_depto SET department_name = 'Tecnologia' WHERE department_id = 60;  -- ORA-01732
+
+CREATE OR REPLACE TRIGGER lt_v_resumen_upd
+INSTEAD OF UPDATE ON lt_v_resumen_depto
+FOR EACH ROW
+BEGIN
+  UPDATE lt_departamento
+     SET department_name = :NEW.department_name,
+         max_empleados   = :NEW.max_empleados
+   WHERE department_id   = :OLD.department_id;
+END;
+/
+SHOW ERRORS
+
+UPDATE lt_v_resumen_depto SET department_name = 'Tecnologia', max_empleados = 10 WHERE department_id = 60;
+SELECT department_id, department_name, max_empleados FROM lt_departamento WHERE department_id = 60;
+ROLLBACK;
+```
+
+### Paso 9: diccionario de datos y estado de los triggers
+
+Con `USER_TRIGGERS` listé los triggers de la tabla (tipo, evento y si están habilitados), apagué el de auditoría con `ALTER TRIGGER ... DISABLE` y comprobé que un cambio de salario ya no dejaba rastro, y lo volví a habilitar. `USER_ERRORS` sirve para leer los errores de compilación de un trigger.
+
+```sql
+SELECT trigger_name, trigger_type, triggering_event, status
+  FROM user_triggers
+ WHERE table_name = 'LT_EMPLOYEE'
+ ORDER BY trigger_name;
+
+ALTER TRIGGER lt_emp_au_salario DISABLE;
+UPDATE lt_employee SET salary = salary + 100 WHERE employee_id = 103;
+SELECT COUNT(*) AS filas_auditoria FROM lt_auditoria_sal;     -- 0: el trigger apagado no audito
+ROLLBACK;
+ALTER TRIGGER lt_emp_au_salario ENABLE;
+
+SELECT name, line, text FROM user_errors WHERE type = 'TRIGGER' ORDER BY name, sequence;   -- sin filas
+```
+
+## Resultado
+
+El resultado es el script completo del laboratorio sobre las copias de HR, con los triggers funcionando, los tres errores provocados a propósito (ORA-04091, ORA-04092 y ORA-01732) y su corrección:
+
+- `LT_EMP_BI`: completa id, correo y fecha al insertar.
+- `LT_EMP_AU_SALARIO` y `LT_EMP_BU_BAJA`: auditan los cambios de salario y rechazan las bajas.
+- `LT_TOPE_DEPTO`: límite de empleados por departamento con un disparador compuesto.
+- `LT_EMP_AI_LOG`: log que sobrevive al `ROLLBACK`.
+- `LT_V_RESUMEN_UPD`: `INSTEAD OF` sobre una vista agrupada.
+
+## Conclusiones
+
+Lo que más me sirvió fue provocar los errores a propósito. Ver el ORA-04091 en mi propio trigger me hizo entender por qué el disparador compuesto separa la recolección (fila) de la validación (sentencia), algo que leído en teoría no me había quedado claro. También me di cuenta de que el momento de disparo no es un detalle: la misma regla en `BEFORE` o en `AFTER` cambia si se alcanza a evitar el cambio o si el trigger ve datos a medias.
+
+## Lo que aprendí
+
+- `BEFORE` sirve para completar o validar datos antes de que se escriban (solo ahí `:NEW` se puede modificar), y `AFTER` para propagar efectos a otras tablas, como la auditoría.
+- En la cláusula `WHEN` se escribe `NEW` y `OLD` sin los dos puntos y dentro del cuerpo con los dos puntos; filtrar con `WHEN` evita ejecutar el trigger sin necesidad.
+- Los triggers de sentencia se disparan una vez y los de fila una vez por cada fila afectada.
+- Un trigger de fila no puede consultar la tabla que lo dispara (ORA-04091); el `COMPOUND TRIGGER` lo resuelve recolectando en la fila y validando en `AFTER STATEMENT`.
+- Un trigger no puede hacer `COMMIT` ni `ROLLBACK` (ORA-04092); lo que deba sobrevivir al `ROLLBACK` va en una transacción autónoma.
+- `INSTEAD OF` le da comportamiento de actualización a una vista con agrupación o varias tablas.
+- Antes de escribir un trigger conviene preguntarse si una restricción declarativa (`CHECK`, `DEFAULT`) alcanza, porque es más simple y no se puede apagar por accidente.
