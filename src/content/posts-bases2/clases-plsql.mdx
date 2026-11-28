@@ -2902,22 +2902,343 @@ ALTER TRIGGER trg_orden_bs DISABLE;
 --   Pista: ALTER TABLE trg_inscripcion DISABLE ALL TRIGGERS.
 --   Logrado si: puede expresar la diferencia en porcentaje y explicar a que se
 --   debe.
---------------------------------------------------------------------------------
 
 
---------------------------------------------------------------------------------
--- LIMPIEZA - ejecute SOLO cuando haya terminado
---------------------------------------------------------------------------------
--- Los disparadores se eliminan antes que las tablas; el de esquema, aparte.
--- DROP TRIGGER trg_audita_ddl;
--- DROP VIEW v_trg_inscripcion_detalle;
--- DROP TABLE trg_inscripcion PURGE;
--- DROP TABLE trg_asignatura PURGE;
--- DROP TABLE trg_estudiante PURGE;
--- DROP TABLE trg_auditoria PURGE;
--- DROP TABLE trg_auditoria_ddl PURGE;
---------------------------------------------------------------------------------
+## Ejercicios propuestos
+
+### Ejercicio 1 - Auditoría de columna
+
+**Punto como aparece en el script:**  
+> Modifique `TRG_INSCRIPCION_AUDITA` para que registre solo cuando cambie la columna `ESTADO`, y que guarde en `DETALLE` el valor anterior y el nuevo. Un `UPDATE` sobre otra columna no debe generar una fila de auditoría.
+
+#### Script que lo soluciona
+
+```sql
+CREATE OR REPLACE TRIGGER trg_inscripcion_audita
+AFTER UPDATE OF estado ON trg_inscripcion
+FOR EACH ROW
+WHEN (NEW.estado <> OLD.estado)
+BEGIN
+  INSERT INTO trg_auditoria (
+    fecha, usuario, operacion, id_anterior, id_nuevo, detalle
+  )
+  VALUES (
+    SYSTIMESTAMP,
+    USER,
+    'UPDATE',
+    :OLD.id_inscripcion,
+    :NEW.id_inscripcion,
+    'Estado: ' || NVL(:OLD.estado, 'NULL') ||
+    ' -> ' || NVL(:NEW.estado, 'NULL')
+  );
+END;
+/
+SHOW ERRORS
 ```
+
+#### Qué hace
+
+El disparador solo se ejecuta ante un `UPDATE` que incluye la columna `ESTADO`. La cláusula `WHEN` filtra los cambios en los que el estado realmente es diferente. La fila de auditoría guarda el valor anterior y el nuevo.
+
+#### Cómo lo pensé
+
+Usé un disparador `AFTER UPDATE OF estado` porque la auditoría solo debe reaccionar a cambios en esa columna. Añadí `WHEN` para evitar guardar registros si se asigna el mismo estado. El ejemplo supone que `ESTADO` no es nulo; si puede serlo, hay que definir también cómo se comparan los cambios hacia o desde `NULL`.
+
+#### Qué aprendí
+
+- `UPDATE OF columna` limita el disparador a las instrucciones que actualizan esa columna.
+- `:OLD` representa el valor anterior y `:NEW` el valor nuevo.
+- La auditoría debe guardar el cambio, no solo indicar que ocurrió un `UPDATE`.
+- Al reemplazar el disparador original, también cambia qué operaciones registra: esta versión registra cambios de estado, no `INSERT` ni `DELETE`.
+
+### Ejercicio 2 - Prohibir el borrado
+
+**Punto como aparece en el script:**  
+> Escriba un disparador que impida eliminar inscripciones en estado `ACTIVA` y sugiera en el mensaje pasarlas a `CERRADA`. El `DELETE` de una inscripción `CERRADA` debe funcionar y el de una `ACTIVA` debe fallar con un mensaje propio.
+
+#### Script que lo soluciona
+
+```sql
+CREATE OR REPLACE TRIGGER trg_no_borrar_inscripcion_activa
+BEFORE DELETE ON trg_inscripcion
+FOR EACH ROW
+BEGIN
+  IF :OLD.estado = 'ACTIVA' THEN
+    RAISE_APPLICATION_ERROR(
+      -20021,
+      'No se puede borrar una inscripcion ACTIVA; cambie su estado a CERRADA.'
+    );
+  END IF;
+END;
+/
+SHOW ERRORS
+```
+
+#### Qué hace
+
+Antes de borrar cada fila, revisa su estado. Si está `ACTIVA`, levanta un error de aplicación y cancela el borrado. Para los demás estados, el `DELETE` continúa normalmente.
+
+#### Cómo lo pensé
+
+La regla debe verificarse antes de que Oracle elimine la fila, por eso usé `BEFORE DELETE`. La fila que se está borrando solo tiene valor anterior, así que la condición consulta `:OLD.estado`.
+
+#### Qué aprendí
+
+- `RAISE_APPLICATION_ERROR` permite devolver un mensaje y un código propios.
+- Un disparador `BEFORE DELETE` puede impedir que se complete la operación.
+- Una regla de negocio puede proteger los datos incluso si alguien ejecuta el `DELETE` directamente, fuera de un procedimiento.
+
+### Ejercicio 3 - Vista actualizable completa
+
+**Punto como aparece en el script:**  
+> Agregue a la vista del PASO 6 los disparadores `INSTEAD OF INSERT` e `INSTEAD OF DELETE`, resolviendo el estudiante y la asignatura por nombre. La inserción y el borrado deben poder hacerse usando solo la vista.
+
+#### Suposición para el ejemplo
+
+Este ejemplo supone que la vista se llama `VW_INSCRIPCION_DETALLE` y muestra las columnas `ID_INSCRIPCION`, `ESTUDIANTE`, `ASIGNATURA` y `ESTADO`. También supone que las tablas `TRG_ESTUDIANTE` y `TRG_ASIGNATURA` tienen las columnas `NOMBRE` y `TITULO`, respectivamente. Si el PASO 6 usa otros nombres, deben reemplazarse en la vista y los disparadores.
+
+#### Script que lo soluciona
+
+```sql
+CREATE OR REPLACE VIEW vw_inscripcion_detalle AS
+SELECT i.id_inscripcion,
+       e.nombre AS estudiante,
+       a.titulo AS asignatura,
+       i.estado
+  FROM trg_inscripcion i
+  JOIN trg_estudiante e ON e.id_estudiante = i.id_estudiante
+  JOIN trg_asignatura a ON a.id_asignatura = i.id_asignatura;
+/
+
+CREATE OR REPLACE TRIGGER trg_vista_inscripcion_insert
+INSTEAD OF INSERT ON vw_inscripcion_detalle
+FOR EACH ROW
+DECLARE
+  v_id_estudiante trg_estudiante.id_estudiante%TYPE;
+  v_id_asignatura trg_asignatura.id_asignatura%TYPE;
+BEGIN
+  SELECT id_estudiante
+    INTO v_id_estudiante
+    FROM trg_estudiante
+   WHERE nombre = :NEW.estudiante;
+
+  SELECT id_asignatura
+    INTO v_id_asignatura
+    FROM trg_asignatura
+   WHERE titulo = :NEW.asignatura;
+
+  INSERT INTO trg_inscripcion (id_estudiante, id_asignatura, estado)
+  VALUES (
+    v_id_estudiante,
+    v_id_asignatura,
+    NVL(:NEW.estado, 'PENDIENTE')
+  );
+END;
+/
+SHOW ERRORS
+
+CREATE OR REPLACE TRIGGER trg_vista_inscripcion_delete
+INSTEAD OF DELETE ON vw_inscripcion_detalle
+FOR EACH ROW
+BEGIN
+  DELETE FROM trg_inscripcion
+   WHERE id_inscripcion = :OLD.id_inscripcion;
+END;
+/
+SHOW ERRORS
+```
+
+#### Prueba
+
+```sql
+INSERT INTO vw_inscripcion_detalle (estudiante, asignatura, estado)
+VALUES ('Ana Maria Torres', 'Bases de Datos 1', 'PENDIENTE');
+
+SELECT id_inscripcion, estudiante, asignatura, estado
+  FROM vw_inscripcion_detalle;
+
+DELETE FROM vw_inscripcion_detalle
+ WHERE id_inscripcion = (
+   SELECT MIN(id_inscripcion)
+     FROM vw_inscripcion_detalle
+    WHERE estudiante = 'Ana Maria Torres'
+      AND asignatura = 'Bases de Datos 1'
+ );
+
+ROLLBACK;
+```
+
+#### Qué hace
+
+El disparador `INSTEAD OF INSERT` busca los identificadores internos a partir de los nombres recibidos y luego inserta en la tabla base. El disparador `INSTEAD OF DELETE` usa el identificador de la fila de la vista para borrar la inscripción correspondiente.
+
+#### Cómo lo pensé
+
+La vista combina información de varias tablas, por lo que un `INSERT` o `DELETE` directo puede no ser suficiente para modificar las tablas base. Los disparadores `INSTEAD OF` traducen esas operaciones a las acciones necesarias sobre `TRG_INSCRIPCION`.
+
+#### Qué aprendí
+
+- Una vista puede ser la interfaz de lectura y escritura, aunque los datos vivan en varias tablas.
+- `INSTEAD OF` permite definir qué significa insertar o borrar una fila de una vista.
+- Los `SELECT ... INTO` pueden producir `NO_DATA_FOUND` si el nombre no existe y `TOO_MANY_ROWS` si no es único. En una aplicación real, conviene manejar esos casos explícitamente o garantizar la unicidad de los nombres.
+
+### Ejercicio 4 - Del disparador a la restricción
+
+**Punto como aparece en el script:**  
+> Escriba la regla del PASO 8 sin disparadores: agregue una columna contadora en `TRG_ASIGNATURA` y manténgala con un procedimiento. Compare ambas soluciones en legibilidad, rendimiento y riesgo, incluyendo qué pasa si alguien inserta directamente sin usar el procedimiento.
+
+#### Suposición para el ejemplo
+
+El siguiente ejemplo supone que la regla del PASO 8 es controlar que el número de inscripciones activas no supere la capacidad de una asignatura. Supone que `TRG_ASIGNATURA` tiene una columna `CUPO_MAXIMO` y que las inscripciones activas usan el estado `ACTIVA`.
+
+#### Script de ejemplo
+
+```sql
+ALTER TABLE trg_asignatura
+  ADD (inscritos_activos NUMBER DEFAULT 0 NOT NULL);
+/
+
+CREATE OR REPLACE PROCEDURE pr_inscribir_estudiante (
+  p_id_estudiante IN trg_inscripcion.id_estudiante%TYPE,
+  p_id_asignatura IN trg_inscripcion.id_asignatura%TYPE
+)
+IS
+  v_cupo_maximo       trg_asignatura.cupo_maximo%TYPE;
+  v_inscritos_activos trg_asignatura.inscritos_activos%TYPE;
+BEGIN
+  -- Bloquear la asignatura evita que dos sesiones consuman el mismo último cupo.
+  SELECT cupo_maximo, inscritos_activos
+    INTO v_cupo_maximo, v_inscritos_activos
+    FROM trg_asignatura
+   WHERE id_asignatura = p_id_asignatura
+     FOR UPDATE;
+
+  IF v_inscritos_activos >= v_cupo_maximo THEN
+    RAISE_APPLICATION_ERROR(
+      -20022,
+      'La asignatura no tiene cupos disponibles.'
+    );
+  END IF;
+
+  INSERT INTO trg_inscripcion (id_estudiante, id_asignatura, estado)
+  VALUES (p_id_estudiante, p_id_asignatura, 'ACTIVA');
+
+  UPDATE trg_asignatura
+     SET inscritos_activos = inscritos_activos + 1
+   WHERE id_asignatura = p_id_asignatura;
+
+  -- No se hace COMMIT: la transacción pertenece al código que invoca
+  -- el procedimiento.
+END pr_inscribir_estudiante;
+/
+SHOW ERRORS
+```
+
+#### Qué hace
+
+El procedimiento bloquea la fila de la asignatura, comprueba el contador contra el cupo máximo, inserta la inscripción y actualiza el contador. No confirma la transacción: quien llama al procedimiento decide si ejecuta `COMMIT` o `ROLLBACK`.
+
+#### Cómo lo pensé
+
+Reemplacé la actualización automática del disparador por una operación explícita. El bloqueo `FOR UPDATE` protege la comprobación frente a dos sesiones que intenten usar el mismo cupo a la vez. La inscripción y el incremento del contador quedan dentro de la misma transacción.
+
+#### Comparación
+
+- **Legibilidad:** el procedimiento hace visible el flujo de validación e inserción; el disparador puede ocultar cambios que ocurren como consecuencia de un `INSERT`.
+- **Rendimiento:** evitar disparadores puede reducir trabajo implícito, aunque debe medirse con los datos y la carga reales.
+- **Riesgo:** si alguien inserta directamente en `TRG_INSCRIPCION` sin pasar por el procedimiento, el contador puede quedar desactualizado y la regla puede incumplirse. Por eso se debe restringir el acceso directo a la tabla o centralizar todas las escrituras mediante el procedimiento.
+
+#### Qué aprendí
+
+- Reemplazar un disparador por un procedimiento puede hacer el flujo más explícito, pero no garantiza por sí solo que todos los usuarios sigan ese flujo.
+- `FOR UPDATE` ayuda a proteger reglas que dependen de un contador compartido.
+- La solución debe mantener juntas, en la misma transacción, la inscripción y la actualización del contador.
+- Si el PASO 8 aplica otra regla o usa otras columnas, hay que adaptar este ejemplo a esa regla concreta.
+
+### Ejercicio 5 - Análisis de impacto
+
+**Punto como aparece en el script:**  
+> Mida cuánto tarda insertar 5000 filas con todos los disparadores activos y con ellos deshabilitados. Use `DBMS_UTILITY.GET_TIME`. Exprese la diferencia en porcentaje y explique a qué se debe.
+
+#### Script de medición
+
+> Ejecuta este bloque en un esquema de pruebas. Si existe una restricción que impida inscripciones repetidas para la misma pareja estudiante-asignatura, prepara filas de prueba distintas para que la carga no falle. Los `ALTER TABLE` requieren privilegios para modificar la tabla y hacen `COMMIT` implícito; no ejecutes esta prueba dentro de una transacción de trabajo que quieras conservar.
+
+```sql
+SET SERVEROUTPUT ON
+
+DECLARE
+  c_filas       CONSTANT PLS_INTEGER := 5000;
+  v_inicio      PLS_INTEGER;
+  v_fin         PLS_INTEGER;
+  v_con_triggers NUMBER;
+  v_sin_triggers NUMBER;
+BEGIN
+  -- Medición con los disparadores activos.
+  v_inicio := DBMS_UTILITY.GET_TIME;
+
+  INSERT INTO trg_inscripcion (id_estudiante, id_asignatura, estado)
+  SELECT 101, 55, 'PENDIENTE'
+    FROM dual
+  CONNECT BY LEVEL <= c_filas;
+
+  v_fin := DBMS_UTILITY.GET_TIME;
+  v_con_triggers := v_fin - v_inicio;
+
+  ROLLBACK;
+
+  -- Medición sin disparadores.
+  ALTER TABLE trg_inscripcion DISABLE ALL TRIGGERS;
+
+  v_inicio := DBMS_UTILITY.GET_TIME;
+
+  INSERT INTO trg_inscripcion (id_estudiante, id_asignatura, estado)
+  SELECT 101, 55, 'PENDIENTE'
+    FROM dual
+  CONNECT BY LEVEL <= c_filas;
+
+  v_fin := DBMS_UTILITY.GET_TIME;
+  v_sin_triggers := v_fin - v_inicio;
+
+  ROLLBACK;
+
+  ALTER TABLE trg_inscripcion ENABLE ALL TRIGGERS;
+
+  DBMS_OUTPUT.PUT_LINE(
+    'Tiempo con triggers (centésimas): ' || v_con_triggers
+  );
+  DBMS_OUTPUT.PUT_LINE(
+    'Tiempo sin triggers (centésimas): ' || v_sin_triggers
+  );
+
+  IF v_con_triggers > 0 THEN
+    DBMS_OUTPUT.PUT_LINE(
+      'Aumento porcentual frente al tiempo sin triggers: ' ||
+      ROUND(
+        (v_con_triggers - v_sin_triggers) * 100 / v_con_triggers,
+        2
+      ) || '%'
+    );
+  END IF;
+END;
+/
+```
+
+#### Qué hace
+
+`DBMS_UTILITY.GET_TIME` devuelve una medida de tiempo en centésimas de segundo. El bloque mide el `INSERT` con los disparadores habilitados, revierte esas filas, repite la medición con los disparadores deshabilitados y vuelve a revertir. Al final los reactiva.
+
+#### Cómo lo pensé
+
+Mantuve iguales la cantidad y el tipo de filas en ambas pruebas para que el cambio principal sea la ejecución de los disparadores. Usé `ROLLBACK` para que las filas de prueba y sus cambios transaccionales no queden guardados. La diferencia se calcula como porcentaje del tiempo medido con disparadores activos.
+
+#### Qué aprendí
+
+- Un disparador añade trabajo a cada operación que lo activa, por ejemplo, insertar filas de auditoría o ejecutar validaciones.
+- La medición puede variar por caché, carga del servidor y otras tareas concurrentes; conviene repetirla y comparar resultados.
+- Deshabilitar disparadores puede dejar de aplicar reglas o auditorías. En un entorno compartido, hay que guardar y restaurar el estado original de cada disparador, no asumir que todos estaban habilitados.
+- La diferencia porcentual ayuda a cuantificar el impacto, pero no demuestra por sí sola que los disparadores deban eliminarse: también hay que considerar la integridad y la auditoría que proporcionan.
+
 
 ## Conclusiones
 
