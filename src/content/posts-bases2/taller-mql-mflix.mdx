@@ -1,0 +1,375 @@
+---
+title: "Taller MQL - Consultas, agregación e índices (sample_mflix)"
+author: "Luna Calderón, Juan Felipe Lozada"
+description: "Taller de Bases de Datos 2 en parejas sobre la base sample_mflix de MongoDB Atlas: consultas con find, pipelines de agregación con $group, $unwind y $lookup, escritura con $out, updateMany y deleteMany, y un índice compuesto con la regla ESR comparado con explain(executionStats)."
+tags: ["bases2", "NoSQL", "MongoDB", "MQL", "Taller", "Índices"]
+publishDate: 2026-11-28
+---
+
+## Introducción
+
+Este taller de Bases de Datos 2 lo hicimos en pareja, Juan Felipe y yo, sobre la base de ejemplo `sample_mflix` de MongoDB Atlas, con las colecciones `movies` y `comments`. Cubre tres temas: consultas con `find`, agregaciones con `aggregate` y escritura e índices. Trabajamos en VS Code con la extensión de MongoDB conectada a Atlas y entregamos un archivo `.js` con un bloque comentado por punto y un PDF con la consulta, la captura del resultado y una explicación de cada punto. La Parte D del taller, el modelado con patrones de diseño, está en su propio post.
+
+## Enunciado
+
+El taller tenía 14 puntos agrupados en tres partes, y un peso del 30 % para la entrega (script y PDF) y del 70 % para la sustentación, donde se explica y se modifica en vivo cada consulta:
+
+- **Parte A, consultas (1 a 5):** películas de drama entre 2000 y 2010 con rating alto, películas de Tom Hanks que no dirigió Spielberg, películas con exactamente tres géneros, películas sin clasificación y títulos que empiezan por "The" y terminan en "Man".
+- **Parte B, agregación (6 a 10):** estadísticas por género, top de directores, películas por década, películas más comentadas y usuarios con más comentarios.
+- **Parte C, escritura e índices (11 a 14):** una colección nueva con `$out`, una actualización masiva, un borrado masivo y la comparación de una consulta antes y después de crear un índice compuesto.
+
+## Desarrollo
+
+### Parte A: consultas con find
+
+**1. Drama entre 2000 y 2010 con rating mayor o igual a 8.** Se combinan tres condiciones que deben cumplirse a la vez. Como `genres` es un arreglo, `genres: "Drama"` coincide si alguno de sus elementos es "Drama". El rango de `released` se escribe con `$gte` y `$lte` usando `ISODate`, porque el campo está guardado como fecha. La proyección deja `title`, `year` e `imdb.rating` y oculta el `_id`, y se ordena por rating de mayor a menor. `limit(10)` solo restringe cuántos documentos se muestran, por eso el conteo total se obtiene aparte con `countDocuments()` y el mismo filtro.
+
+```javascript
+use("sample_mflix");
+
+db.getCollection("movies").find({
+    genres: "Drama",
+    released: {
+        $gte: ISODate('2000-01-01T00:00:00.000Z'),
+        $lte: ISODate('2010-12-31T00:00:00.000Z')
+    },
+    'imdb.rating': { $gte: 8 }
+}, {
+    title: 1, year: 1, 'imdb.rating': 1, _id: 0
+}).sort({ 'imdb.rating': -1 }).limit(10);
+
+// Conteo total con el mismo filtro
+db.getCollection("movies").countDocuments({
+    genres: "Drama",
+    released: {
+        $gte: ISODate('2000-01-01T00:00:00.000Z'),
+        $lte: ISODate('2010-12-31T00:00:00.000Z')
+    },
+    'imdb.rating': { $gte: 8 }
+});
+```
+
+El primer resultado fue *Band of Brothers* (2001) con rating 9,6, seguido de *Death Note* y *North & South* con 9.
+
+**2. Películas de Tom Hanks que no dirigió Steven Spielberg.** `cast: "Tom Hanks"` devuelve los documentos donde al menos un elemento del arreglo es ese actor, y `directors: { $ne: "Steven Spielberg" }` excluye las películas cuyo arreglo de directores lo contiene.
+
+```javascript
+use("sample_mflix");
+
+db.getCollection("movies").find({
+    cast: "Tom Hanks",
+    directors: { $ne: "Steven Spielberg" }
+}, { title: 1, cast: 1, directors: 1, _id: 0 });
+```
+
+**3. Exactamente tres géneros e incluir Comedy y Romance.** `$all` exige que el arreglo contenga los dos valores, sin importar el orden, y `$size: 3` exige que tenga exactamente tres elementos, es decir, esos dos géneros más uno adicional. Entre los resultados salieron *Wild and Woolly* (Comedy, Western, Romance) y *For Heaven's Sake* (Action, Comedy, Romance).
+
+```javascript
+use("sample_mflix");
+
+db.getCollection("movies").find({
+    genres: { $all: ["Comedy", "Romance"], $size: 3 }
+}, { title: 1, genres: 1, _id: 0 });
+```
+
+**4. Películas sin clasificación.** `$or` devuelve los documentos que cumplan al menos una condición: que el campo `rated` no exista, o que valga "NOT RATED" o "UNRATED". En las películas sin el campo, `rated` simplemente no aparece en el resultado. El conteo total, con `countDocuments()`, dio **9.895** películas.
+
+```javascript
+use("sample_mflix");
+
+db.getCollection("movies").find({
+    $or: [
+        { rated: { $exists: false } },
+        { rated: { $eq: "NOT RATED" } },
+        { rated: { $eq: "UNRATED" } }
+    ]
+}, { title: 1, rated: 1, _id: 0 });
+
+db.getCollection("movies").countDocuments({
+    $or: [
+        { rated: { $exists: false } },
+        { rated: { $eq: "NOT RATED" } },
+        { rated: { $eq: "UNRATED" } }
+    ]
+});
+```
+
+**5. Títulos que empiezan por "The" y terminan en "Man".** Se usa `$regex` con `$options: 'i'` para ignorar mayúsculas. En el patrón, `^The` ancla el inicio, `.*` representa cualquier cantidad de caracteres en medio y `man$` ancla el final.
+
+```javascript
+use("sample_mflix");
+
+db.getCollection("movies").find({
+    title: { $regex: '^The.*man$', $options: 'i' }
+}, { title: 1, _id: 0 });
+```
+
+*Observación:* el patrón también devuelve títulos como *The Guardsman* y *The Devil Is a Woman*, porque terminan en las letras "man" aunque no sean la palabra "Man". Si se quisiera la palabra exacta, se puede agregar el límite de palabra `\b`:
+
+```javascript
+db.getCollection("movies").find({
+    title: { $regex: '^The\\b.*\\bMan$', $options: 'i' }
+}, { title: 1, _id: 0 });
+```
+
+### Parte B: agregación
+
+**6. Estadísticas por género.** El pipeline filtra las películas con rating numérico (`$type: "number"`, para descartar los valores vacíos `""`) y con géneros, separa los géneros con `$unwind` para que cada película cuente en cada uno de sus géneros, agrupa para calcular la cantidad, el promedio y el máximo, deja solo los géneros con más de 500 películas (un `$match` después del `$group` funciona como el `HAVING` de SQL), redondea el promedio a dos decimales y ordena de mayor a menor.
+
+```javascript
+use("sample_mflix");
+
+db.getCollection("movies").aggregate([
+    {
+        $match: {
+            "imdb.rating": { $type: "number" },
+            genres: { $exists: true, $ne: null }
+        }
+    },
+    { $unwind: "$genres" },
+    {
+        $group: {
+            _id: "$genres",
+            cantidadPeliculas: { $sum: 1 },
+            promedioRating: { $avg: "$imdb.rating" },
+            ratingMaximo: { $max: "$imdb.rating" }
+        }
+    },
+    { $match: { cantidadPeliculas: { $gt: 500 } } },
+    {
+        $project: {
+            _id: 0,
+            genero: "$_id",
+            cantidadPeliculas: 1,
+            promedioRating: { $round: ["$promedioRating", 2] },
+            ratingMaximo: 1
+        }
+    },
+    { $sort: { promedioRating: -1 } }
+]);
+```
+
+El género con mejor promedio fue Documentary (7,37, con 1.824 películas), seguido de History (7,17) y War (7,13); el de peor promedio fue Horror (5,78). Drama es el género con más películas (12.347), con un promedio de 6,8.
+
+**7. Top 5 de directores.** Se filtran las películas con rating de 7,5 o más y con directores, se separan los directores con `$unwind`, se agrupa por director contando sus películas y juntando los títulos con `$push`, se conservan los que tienen al menos cinco, se limita la lista a tres títulos con `$slice` y se toma el top 5.
+
+```javascript
+db.getCollection("movies").aggregate([
+    {
+        $match: {
+            "imdb.rating": { $gte: 7.5 },
+            directors: { $exists: true, $ne: null }
+        }
+    },
+    { $unwind: "$directors" },
+    {
+        $group: {
+            _id: "$directors",
+            cantidadPeliculas: { $sum: 1 },
+            titulos: { $push: "$title" }
+        }
+    },
+    { $match: { cantidadPeliculas: { $gte: 5 } } },
+    {
+        $project: {
+            _id: 0,
+            director: "$_id",
+            cantidadPeliculas: 1,
+            titulos: { $slice: ["$titulos", 3] }
+        }
+    },
+    { $sort: { cantidadPeliculas: -1 } },
+    { $limit: 5 }
+]);
+```
+
+El top quedó así: Martin Scorsese (20), William Wyler (17), Hayao Miyazaki (17), Ingmar Bergman (16) y Steven Spielberg (15).
+
+**8. Películas por década desde 1950.** Se filtran los años numéricos de 1950 en adelante, se calcula la década dividiendo el año entre 10, redondeando hacia abajo y multiplicando por 10, se agrupa por esa década y se construye el nombre con `$concat` (el año y la "s"). En la primera versión el `$sort` iba después del `$project`, que ya había quitado el `_id`, y por eso las décadas salían desordenadas (1950s, 1990s, 1960s, ...). Se corrigió poniendo el `$sort` antes del `$project`, mientras el `_id` todavía existe.
+
+```javascript
+db.getCollection("movies").aggregate([
+    { $match: { year: { $gte: 1950, $type: "number" } } },
+    {
+        $group: {
+            _id: { $multiply: [{ $floor: { $divide: ["$year", 10] } }, 10] },
+            cantidadPeliculas: { $sum: 1 }
+        }
+    },
+    { $sort: { _id: 1 } },
+    {
+        $project: {
+            _id: 0,
+            decada: { $concat: [{ $toString: "$_id" }, "s"] },
+            cantidadPeliculas: 1
+        }
+    }
+]);
+```
+
+La década con más películas fue la de 2000, con 7.196, y la de 1950, con 617, la que menos.
+
+**9. Top 10 de películas más comentadas.** Se agrupan los comentarios por `movie_id` contando cuántos tiene cada película, se ordenan de mayor a menor y se toman los 10 primeros, y solo entonces se usa `$lookup` para traer los datos de esas 10 películas desde `movies`. Hacer el `$limit` antes del `$lookup` evita unir toda la colección. Al final, `$unwind` convierte el arreglo del `$lookup` en un objeto y `$project` deja el título, el año y la cantidad de comentarios.
+
+```javascript
+db.getCollection("comments").aggregate([
+    { $group: { _id: "$movie_id", cantidadComentarios: { $sum: 1 } } },
+    { $sort: { cantidadComentarios: -1 } },
+    { $limit: 10 },
+    {
+        $lookup: {
+            from: "movies",
+            localField: "_id",
+            foreignField: "_id",
+            as: "pelicula"
+        }
+    },
+    { $unwind: "$pelicula" },
+    {
+        $project: {
+            _id: 0,
+            titulo: "$pelicula.title",
+            anio: "$pelicula.year",
+            cantidadComentarios: 1
+        }
+    }
+]);
+```
+
+**10. Usuarios con más de 250 comentarios.** Se filtran los comentarios con email y fecha válidos (`$type: "date"`), se agrupa por email contando los comentarios y obteniendo la fecha mínima y máxima con `$min` y `$max`, y se conservan los que superan 250. Resultaron 7 usuarios, encabezados por `roger_ashton-griffiths@gameofthron.es` con 277 comentarios. Llamó la atención que la fecha del primer comentario de todos ellos cae en 1970, algo raro de los datos del dataset.
+
+```javascript
+db.getCollection("comments").aggregate([
+    {
+        $match: {
+            email: { $exists: true, $ne: null },
+            date: { $type: "date" }
+        }
+    },
+    {
+        $group: {
+            _id: "$email",
+            cantidadComentarios: { $sum: 1 },
+            primerComentario: { $min: "$date" },
+            ultimoComentario: { $max: "$date" }
+        }
+    },
+    { $match: { cantidadComentarios: { $gt: 250 } } },
+    {
+        $project: {
+            _id: 0,
+            email: "$_id",
+            cantidadComentarios: 1,
+            primerComentario: 1,
+            ultimoComentario: 1
+        }
+    },
+    { $sort: { cantidadComentarios: -1 } }
+]);
+```
+
+### Parte C: escritura e índices
+
+**11. Colección `peliculas_pareja` con `$out`.** Un pipeline de cuatro etapas sobre `movies`: `$match` selecciona las películas de 2015 con rating numérico (para que los valores vacíos no se clasifiquen mal), `$addFields` crea el campo `categoria` con `$switch` ("Alta" desde 7,5, "Media" desde 6 y "Baja" en cualquier otro caso con `default`; como `$switch` se detiene en la primera rama verdadera, la rama "Media" no necesita un límite superior), `$project` deja `title`, `genres`, `imdb.rating` y `categoria`, y `$out` escribe el resultado en la colección nueva, reemplazándola por completo si ya existía.
+
+```javascript
+use("sample_mflix");
+
+db.getCollection("movies").aggregate([
+    { $match: { year: 2015, 'imdb.rating': { $type: "number" } } },
+    { $addFields: { categoria: { $switch: {
+        branches: [
+            { case: { $gte: ["$imdb.rating", 7.5] }, then: "Alta" },
+            { case: { $gte: ["$imdb.rating", 6] },   then: "Media" }
+        ],
+        default: "Baja"
+    } } } },
+    { $project: { title: 1, genres: 1, 'imdb.rating': 1, categoria: 1, _id: 0 } },
+    { $out: "peliculas_pareja" }
+]);
+
+db.getCollection("peliculas_pareja").find();
+```
+
+**12. `updateMany` sobre las de categoría "Media".** El filtro `{ categoria: "Media" }` selecciona esas películas; `$set` agrega el campo `revisado` y `$inc` suma 0,1 al rating (con notación de punto porque está anidado en `imdb`). `matchedCount` indica cuántos documentos cumplieron el filtro y `modifiedCount` cuántos se modificaron realmente. Dieron **231** y **231**, y coinciden porque a todas se les agrega un campo nuevo y se les cambia el rating.
+
+```javascript
+use("sample_mflix");
+
+const resultado = db.getCollection("peliculas_pareja").updateMany(
+    { categoria: "Media" },
+    { $set: { revisado: true }, $inc: { "imdb.rating": 0.1 } }
+);
+
+print("matchedCount: " + resultado.matchedCount);
+print("modifiedCount: " + resultado.modifiedCount);
+```
+
+**13. `deleteMany` sobre las de categoría "Baja".** Elimina todos los documentos de `peliculas_pareja` con `categoria: "Baja"` y se lee `deletedCount` para saber cuántos se borraron: **62**.
+
+```javascript
+use("sample_mflix");
+
+const resultado = db.getCollection("peliculas_pareja").deleteMany({
+    categoria: "Baja"
+});
+
+print("Documentos eliminados: " + resultado.deletedCount);
+```
+
+**14. Índice compuesto con la regla ESR.** Se ejecutó la consulta del punto 1 con `explain("executionStats")`. Sin índice, el plan ganador usó `COLLSCAN`: recorrió la colección completa (21.349 documentos examinados, 27 ms) y tuvo que ordenar en memoria (etapa `SORT`). Después se creó un índice compuesto siguiendo la regla ESR (Equality, Sort, Range): primero `genres`, que se compara por igualdad; luego `imdb.rating` en orden descendente, que es el campo por el que se ordena; y por último `released`, que se usa en un rango. Con el índice, el plan pasó a `IXSCAN`: examinó 19 llaves y solo 10 documentos en 1 ms, y desapareció la etapa `SORT`, porque el índice ya entrega los documentos en el orden pedido. Al final se eliminó el índice.
+
+```javascript
+// 14.1 Antes del índice
+db.getCollection("movies").find({
+    genres: "Drama",
+    released: {
+        $gte: ISODate('2000-01-01T00:00:00.000Z'),
+        $lte: ISODate('2010-12-31T00:00:00.000Z')
+    },
+    'imdb.rating': { $gte: 8 }
+}, {
+    title: 1, year: 1, 'imdb.rating': 1, _id: 0
+}).sort({ 'imdb.rating': -1 }).limit(10).explain("executionStats");
+/**
+ * Plan: COLLSCAN
+ * totalDocsExamined: 21349
+ * executionTimeMillis: 27
+ */
+
+// 14.2 Crear el índice (E: genres, S: imdb.rating, R: released)
+db.getCollection("movies").createIndex({
+    genres: 1,
+    "imdb.rating": -1,
+    released: 1
+});
+
+// 14.3 Ejecutar de nuevo la consulta de 14.1
+/**
+ * Plan: IXSCAN
+ * totalKeysExamined: 19
+ * totalDocsExamined: 10
+ * executionTimeMillis: 1
+ */
+
+// 14.4 Eliminar el índice
+db.getCollection("movies").dropIndex("genres_1_imdb.rating_-1_released_1");
+```
+
+## Resultado
+
+Se resolvieron los 14 puntos de las partes A, B y C y se entregaron el archivo `taller_calderon_lozada.js` y el PDF con las capturas. En el camino se afinaron tres cosas respecto a la entrega: el conteo total del punto 1, el orden de las décadas del punto 8, que salía desordenado, y la consulta del punto 9, que no aparecía en el script.
+
+## Conclusiones
+
+Lo más importante del taller fue entender el orden de las etapas de una pipeline: filtrar primero con `$match` reduce lo que sigue, y poner el `$sort` en el lugar equivocado, como pasó con las décadas, o el `$limit` después del `$lookup`, cambia el resultado o el costo. También vimos que los datos reales traen valores raros (ratings vacíos, fechas de 1970), por lo que conviene filtrar por tipo antes de calcular. Y el punto 14 mostró con números qué hace un índice: pasar de revisar 21.349 documentos a 10.
+
+## Lo que aprendimos
+
+- Al filtrar un campo que es un arreglo, MongoDB devuelve el documento si alguno de sus elementos coincide; `$all` y `$size` permiten exigir el contenido y el tamaño exacto, y `$in` basta con que coincida uno.
+- `$exists` distingue un campo ausente de uno con valor, y `limit()` restringe cuántos documentos se muestran, no cuántos cumplen el filtro: el total se obtiene con `countDocuments()`.
+- Las etapas de un pipeline se ejecutan en el orden en que se escriben: `$match`, `$unwind`, `$group`, `$project`, `$sort` y `$limit`; un `$sort` después de un `$project` que quitó el campo no ordena nada.
+- Conviene filtrar con `$type` para descartar valores vacíos antes de calcular promedios, y un `$match` después de un `$group` funciona como el `HAVING` de SQL.
+- `$unwind` convierte cada elemento de un arreglo en un documento para poder agruparlo, y `$lookup` une dos colecciones; conviene limitar antes de unir.
+- `$out` guarda el resultado de un pipeline como una colección nueva, y `matchedCount` y `modifiedCount` no siempre coinciden.
+- Un índice compuesto diseñado con la regla ESR (igualdad, orden, rango) cambia el plan de `COLLSCAN` a `IXSCAN`: en este caso los documentos examinados bajaron de 21.349 a 10 y el tiempo de 27 ms a 1 ms.

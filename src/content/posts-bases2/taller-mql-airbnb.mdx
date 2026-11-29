@@ -1,0 +1,412 @@
+---
+title: "Taller MQL - CRUD y agregaciones en sample_airbnb"
+author: "Luna Calderón"
+description: "Taller de Bases de Datos 2 sobre la colección listingsAndReviews de sample_airbnb en MongoDB Atlas: 30 ejercicios de inserción, consultas con find, actualizaciones y agregaciones, con las dificultades y restricciones encontradas en cada parte."
+tags: ["bases2", "NoSQL", "MongoDB", "MQL", "Taller", "CRUD"]
+publishDate: 2026-11-28
+---
+
+## Introducción
+
+En este taller de Bases de Datos 2 se consolidan las operaciones fundamentales de MQL (MongoDB Query Language): `find` con filtros, proyecciones y ordenamientos, inserciones, actualizaciones y agregaciones. Se trabaja sobre la colección `listingsAndReviews` de la base de ejemplo `sample_airbnb` de MongoDB Atlas, que guarda alojamientos tipo Airbnb con su dirección, amenidades, precio y calificaciones. Los scripts se escribieron en VS Code con la extensión de MongoDB, conectado a Atlas.
+
+## Enunciado
+
+El taller tiene 30 ejercicios agrupados en cuatro partes:
+
+- **Inserción (1 a 5):** `insertOne`, un objeto anidado, `insertMany`, un arreglo y la validación del `_id`.
+- **Consultas con find (6 a 15):** filtros por país, `$gt`, `$lt`, `$and`, `$in`, expresiones regulares, consultas sobre arreglos, `sort` y `limit`, y proyección con ordenamiento.
+- **Actualización (16 a 20):** `updateOne`, `$set`, `$push`, `updateMany` con `$inc` y `$pull`, y `upsert`.
+- **Agregación (21 a 30):** `$match`, `$count`, `$group`, `$unwind`, `$project`, `$bucket`, `$lookup` y operadores de fecha.
+
+El entregable pedía un documento con los scripts, una evidencia de cada ejecución y, por cada ejercicio, las dificultades y restricciones encontradas.
+
+## Desarrollo
+
+### Parte 1: Inserción (ejercicios 1 a 5)
+
+**1. insertOne básico.** Se inserta un listing con nombre, resumen, tipo de propiedad y precio. El precio se guarda como `Decimal128`, el mismo tipo que usa la colección, para evitar errores de redondeo con dinero.
+
+```javascript
+use("sample_airbnb");
+
+db.getCollection("listingsAndReviews").insertOne({
+    name: 'Cozy Cabin Retreat',
+    summary: 'A little cozy cabin in the middle of the woods',
+    property_type: 'Cabin',
+    price: Decimal128('150.00')
+});
+
+db.getCollection("listingsAndReviews").find({ name: "Cozy Cabin Retreat" });
+```
+
+**2. insertOne con objeto anidado.** El listing lleva un subdocumento `address` con `country` y `market`. Al buscarlo con `address: { ... }` el subdocumento debe coincidir exacto, con los mismos campos y en el mismo orden; con la notación de punto basta que coincidan esos dos campos.
+
+```javascript
+db.getCollection("listingsAndReviews").insertOne({
+    address: { country: "Chile", market: "Santiago" }
+});
+
+// Coincidencia exacta del subdocumento
+db.getCollection("listingsAndReviews").find({
+    address: { country: "Chile", market: "Santiago" }
+});
+
+// Con notación de punto (más flexible)
+db.getCollection("listingsAndReviews").find({
+    "address.country": "Chile", "address.market": "Santiago"
+});
+```
+
+**3. insertMany simple.** Dos listings en una sola operación, cada uno con nombre y precio.
+
+```javascript
+db.getCollection("listingsAndReviews").insertMany([
+    { name: "Studio de Arte Urbano", price: 80.00 },
+    { name: "Loft Minimalista", price: 110.00 }
+]);
+
+db.getCollection("listingsAndReviews").find({ name: "Studio de Arte Urbano", price: 80.00 });
+db.getCollection("listingsAndReviews").find({ name: "Loft Minimalista", price: 110.00 });
+```
+
+**4. insertMany con arreglos.** Listings con un arreglo `amenities` de tres elementos o más. Los precios se guardan como `Decimal128`, igual que en el ejercicio 1.
+
+```javascript
+db.getCollection("listingsAndReviews").insertMany([
+    {
+        name: "Casa del Lago",
+        price: Decimal128("200.00"),
+        amenities: ["Wifi", "Kitchen", "Free parking"]
+    },
+    {
+        name: "Apartamento Centro",
+        price: Decimal128("95.00"),
+        amenities: ["Wifi", "Heating", "Cable TV", "Kitchen"]
+    }
+]);
+```
+
+**5. Validación del `_id`.** Se busca un `_id` que ya existe y se intenta insertar otro documento con el mismo valor. MongoDB lanza el error `E11000 duplicate key error`: el `_id` es único dentro de la colección y no permite un segundo documento con el mismo identificador.
+
+```javascript
+db.getCollection("listingsAndReviews").find({ _id: "10006546" });
+
+// Error: E11000 duplicate key error collection: sample_airbnb.listingsAndReviews
+db.getCollection("listingsAndReviews").insertOne({ _id: "10006546" });
+```
+
+**Dificultades y restricciones:**
+- En esta colección el `_id` es un texto (por ejemplo `"10006546"`), no un `ObjectId`, así que al buscarlo hay que escribirlo entre comillas.
+- Los documentos insertados en los ejercicios 1 a 4 no tienen todos los campos de los demás listings (por ejemplo, no tienen `amenities` ni `last_review`). MongoDB lo permite por su esquema flexible, pero hay que tenerlo en cuenta en las consultas siguientes.
+
+### Parte 2: Consultas con find (ejercicios 6 a 15)
+
+**6. find por país.** Se filtra por el campo anidado `address.country`. El enunciado pide mostrar solo `name` y `price`, así que se agrega la proyección.
+
+```javascript
+db.getCollection("listingsAndReviews").find(
+    { "address.country": "Brazil" },
+    { name: 1, price: 1, _id: 0 }
+).sort({ name: 1, price: 1 });
+```
+
+**7. `$gt`.** Listings con más de 5 camas, mostrando solo el nombre y el número de reseñas.
+
+```javascript
+db.getCollection("listingsAndReviews").find(
+    { beds: { $gt: 5 } },
+    { name: 1, number_of_reviews: 1, _id: 0 }
+);
+```
+
+**8. `$lt`.** Listings con un precio menor a 75. Aunque el precio está guardado como `Decimal128`, MongoDB lo compara con el número normalmente.
+
+```javascript
+db.getCollection("listingsAndReviews").find(
+    { price: { $lt: 75 } },
+    { name: 1, price: 1, property_type: 1, _id: 0 }
+);
+```
+
+**9. `$and` con objeto anidado.** Apartamentos ubicados en el mercado de New York.
+
+```javascript
+db.getCollection("listingsAndReviews").find({
+    $and: [
+        { property_type: "Apartment" },
+        { "address.market": "New York" }
+    ]
+});
+```
+
+**10. `$in`.** Listings cuyo tipo de propiedad sea una de las opciones de una lista.
+
+```javascript
+db.getCollection("listingsAndReviews").find({
+    property_type: { $in: ["House", "Condominium"] }
+});
+```
+
+**11. Expresión regular.** Nombres que contengan "Luxury" sin distinguir mayúsculas.
+
+```javascript
+db.getCollection("listingsAndReviews").find({
+    name: { $regex: "Luxury", $options: "i" }
+});
+```
+
+**12. Búsqueda en un arreglo.** Al filtrar un campo que es un arreglo con un valor simple, MongoDB devuelve el documento si alguno de sus elementos coincide.
+
+```javascript
+db.getCollection("listingsAndReviews").find({ amenities: "Heating" });
+```
+
+**13. `$size`.** Listings con exactamente 20 amenidades.
+
+```javascript
+db.getCollection("listingsAndReviews").find({ amenities: { $size: 20 } });
+```
+
+**14. `sort` y `limit`.** Los 10 listings más caros, con su nombre, precio y país.
+
+```javascript
+db.getCollection("listingsAndReviews")
+    .find({}, { name: 1, price: 1, "address.country": 1, _id: 0 })
+    .sort({ price: -1 })
+    .limit(10);
+```
+
+**15. Proyección y ordenamiento.** Listings sin `last_review`. El filtro `last_review: null` devuelve los documentos donde el campo es nulo **o no existe**, que es lo que pide el enunciado (ausente o nulo).
+
+```javascript
+db.getCollection("listingsAndReviews")
+    .find(
+        { last_review: null },
+        { name: 1, summary: 1, description: 1, _id: 0 }
+    )
+    .sort({ number_of_reviews: -1 });
+```
+
+**Dificultades y restricciones:**
+- `$size` solo acepta un número exacto; para pedir "más de N elementos" no sirve, y hay que usar un `$expr` o una agregación (ejercicio 21).
+- Para el ejercicio 6, la primera versión ordenaba pero no proyectaba solo `name` y `price`; el enunciado lo pide, así que se agregó la proyección.
+- Un campo ausente y un campo con valor `null` se comportan igual con `{ campo: null }`; para distinguirlos se usa `$exists`.
+
+### Parte 3: Actualización (ejercicios 16 a 20)
+
+**16. `updateOne` simple.** Cambia el tipo de propiedad del listing "Cozy Cabin Retreat".
+
+```javascript
+db.getCollection("listingsAndReviews").updateOne(
+    { name: "Cozy Cabin Retreat" },
+    { $set: { property_type: "Entire home/apt" } }
+);
+```
+
+**17. `$push` sobre el listing del ejercicio 2.** El listing del ejercicio 2 no tiene nombre, así que se identifica por su dirección. Como no tenía el campo `amenities`, `$push` lo crea como un arreglo con el nuevo elemento. La primera versión buscaba por `name: "cozy cabin"`, que no coincide con ningún documento (el nombre es "Cozy Cabin Retreat" y la comparación distingue mayúsculas), por lo que no modificaba nada.
+
+```javascript
+db.getCollection("listingsAndReviews").updateOne(
+    { "address.country": "Chile", "address.market": "Santiago" },
+    { $push: { amenities: "Smart TV" } }
+);
+```
+
+**18. `updateMany` con `$inc`.** Suma 1 a las reseñas de todos los listings de España.
+
+```javascript
+db.getCollection("listingsAndReviews").updateMany(
+    { "address.country": "Spain" },
+    { $inc: { number_of_reviews: 1 } }
+);
+```
+
+**19. `updateMany` con `$pull`.** Quita "Cable TV" del arreglo de amenidades de todos los listings que la tengan.
+
+```javascript
+db.getCollection("listingsAndReviews").updateMany(
+    { amenities: "Cable TV" },
+    { $pull: { amenities: "Cable TV" } }
+);
+```
+
+**20. `upsert`.** Si no existe un listing con ese nombre, `upsert: true` lo inserta; el campo `name` sale del filtro y el resto de los campos, del `$set`.
+
+```javascript
+db.getCollection("listingsAndReviews").updateOne(
+    { name: "Mansión de Prueba" },
+    {
+        $set: {
+            price: Decimal128("1500.00"),
+            "address.country": "United States"
+        }
+    },
+    { upsert: true }
+);
+```
+
+**Dificultades y restricciones:**
+- `updateOne` modifica solo el primer documento que coincide, así que el filtro debe identificar bien el documento (como en el 17).
+- En los resultados de una actualización hay que mirar `matchedCount` y `modifiedCount`: si `matchedCount` es 0, el filtro no encontró nada.
+- `$push` crea el arreglo si el campo no existe, pero falla si el campo existe y no es un arreglo.
+
+### Parte 4: Agregación (ejercicios 21 a 30)
+
+**21. `$match` y `$count`.** Cuenta cuántos listings tienen más de 10 amenidades. Como `$size` pide un arreglo, la condición se escribe dentro de `$expr`. Los listings que se insertaron en los ejercicios anteriores no tienen `amenities`, y `$size` falla con un campo ausente, por lo que conviene reemplazar el campo ausente por un arreglo vacío con `$ifNull`.
+
+```javascript
+db.getCollection("listingsAndReviews").aggregate([
+    { $match: { $expr: { $gt: [{ $size: { $ifNull: ["$amenities", []] } }, 10] } } },
+    { $count: "total_mas_de_10_amenities" }
+]);
+```
+
+**22. Precio promedio por país.** `$group` agrupa por `address.country` y calcula el promedio con `$avg`.
+
+```javascript
+db.getCollection("listingsAndReviews").aggregate([
+    {
+        $group: {
+            _id: "$address.country",
+            precio_promedio: { $avg: "$price" }
+        }
+    }
+]);
+```
+
+**23. Top 5 de amenidades.** `$unwind` convierte cada elemento del arreglo en un documento, se cuenta la frecuencia de cada amenidad, se ordena de mayor a menor y se limita a 5.
+
+```javascript
+db.getCollection("listingsAndReviews").aggregate([
+    { $unwind: "$amenities" },
+    { $group: { _id: "$amenities", frecuencia: { $sum: 1 } } },
+    { $sort: { frecuencia: -1 } },
+    { $limit: 5 }
+]);
+```
+
+**24. Cantidad de listings por tipo de propiedad.** `$match` descarta los tipos nulos, `$group` cuenta y `$sort` deja primero los más comunes.
+
+```javascript
+db.getCollection("listingsAndReviews").aggregate([
+    { $match: { property_type: { $ne: null } } },
+    { $group: { _id: "$property_type", cantidad: { $sum: 1 } } },
+    { $sort: { cantidad: -1 } }
+]);
+```
+
+**25. `$project` y conversión de tipo.** `$toInt` convierte el precio (`Decimal128`) a un entero y lo guarda en un campo nuevo, `price_entero`.
+
+```javascript
+db.getCollection("listingsAndReviews").aggregate([
+    {
+        $project: {
+            _id: 0,
+            name: 1,
+            price: 1,
+            price_entero: { $toInt: "$price" }
+        }
+    }
+]);
+```
+
+**26. Pipeline complejo.** Se filtran los listings con al menos 10 reseñas y se calcula el promedio de la calificación. Con `_id: null` el `$group` junta todos los documentos en un solo grupo.
+
+```javascript
+db.getCollection("listingsAndReviews").aggregate([
+    { $match: { number_of_reviews: { $gte: 10 } } },
+    {
+        $group: {
+            _id: null,
+            promedio_rating: { $avg: "$review_scores.review_scores_rating" }
+        }
+    }
+]);
+```
+
+**27. `$bucket` para rangos de precio.** Los rangos se definen con `boundaries`: cada rango incluye el límite inferior y excluye el superior, y `default` recoge lo que queda fuera. Con los límites 0, 101, 301 y 1001 se obtienen los rangos 0-100, 101-300, 301-1000 y "1001 o más".
+
+```javascript
+db.getCollection("listingsAndReviews").aggregate([
+    {
+        $bucket: {
+            groupBy: "$price",
+            boundaries: [0, 101, 301, 1001],
+            default: "1001 o más",
+            output: { cantidad: { $sum: 1 } }
+        }
+    }
+]);
+```
+
+**28. `$lookup` (ejercicio teórico).** En `sample_airbnb` no hay una colección de anfitriones, así que el ejercicio se resuelve describiendo la pipeline que se usaría si existiera una colección `hosts`: `$lookup` une cada listing con su anfitrión por `host.host_id`, `$unwind` convierte el arreglo resultante en un objeto y `$project` deja el nombre del listing y del anfitrión.
+
+```javascript
+db.getCollection("listingsAndReviews").aggregate([
+    {
+        $lookup: {
+            from: "hosts",
+            localField: "host.host_id",
+            foreignField: "host_id",
+            as: "info_anfitrion"
+        }
+    },
+    { $unwind: "$info_anfitrion" },
+    { $project: { _id: 0, name: 1, "info_anfitrion.host_name": 1 } }
+]);
+```
+
+**29. Densidad de huéspedes.** Promedio de `accommodates` (capacidad máxima de huéspedes) por tipo de propiedad, de mayor a menor.
+
+```javascript
+db.getCollection("listingsAndReviews").aggregate([
+    {
+        $group: {
+            _id: "$property_type",
+            promedio_capacidad: { $avg: "$accommodates" }
+        }
+    },
+    { $sort: { promedio_capacidad: -1 } }
+]);
+```
+
+**30. Última reseña por año.** Se filtran los listings con `last_review` y se agrupa por el año de esa fecha con `$year` dentro del `$group`.
+
+```javascript
+db.getCollection("listingsAndReviews").aggregate([
+    { $match: { last_review: { $ne: null } } },
+    {
+        $group: {
+            _id: { $year: "$last_review" },
+            cantidad: { $sum: 1 }
+        }
+    },
+    { $sort: { _id: 1 } }
+]);
+```
+
+**Dificultades y restricciones:**
+- `$size` lanza un error si el campo no es un arreglo (incluido un campo ausente), por eso en el ejercicio 21 se usa `$ifNull`.
+- `$avg` ignora los documentos donde el campo no existe o no es numérico, así que los promedios no cuentan los listings sin ese dato.
+- En `$bucket` el límite superior de cada rango es exclusivo, y los valores que quedan fuera de todos los rangos van al `default`; si no se define, MongoDB lanza un error.
+- El ejercicio 28 no se puede ejecutar contra `sample_airbnb`, porque la colección `hosts` no existe; por eso solo se describe.
+
+## Resultado
+
+Se resolvieron los 30 ejercicios sobre `listingsAndReviews`: 5 de inserción, 10 consultas con `find`, 5 actualizaciones y 10 agregaciones (el último grupo incluye el ejercicio teórico del `$lookup`). En el camino se corrigieron tres ejercicios: el 6, al que le faltaba la proyección, el 17, que no encontraba el documento por el nombre equivocado, y el 21, que podía fallar con los listings sin `amenities`.
+
+## Conclusiones
+
+Este taller mostró lo flexible que es MongoDB: se pueden insertar documentos con campos distintos en la misma colección, pero esa flexibilidad se paga en las consultas, porque un campo ausente puede hacer fallar una agregación como pasó con `$size`. También se vio la diferencia entre `find`, que sirve para filtrar y proyectar, y `aggregate`, que permite agrupar, contar, convertir tipos y calcular promedios en una sola pipeline.
+
+## Lo que aprendimos
+
+- Los documentos insertados en una colección pueden tener campos distintos, pero el `_id` es único y repetirlo da el error `E11000`.
+- Los campos de un subdocumento se consultan con la notación de punto, y el subdocumento completo solo coincide si es exacto y está en el mismo orden.
+- Filtrar un arreglo con un valor devuelve el documento si algún elemento coincide, `$size` exige un tamaño exacto y `$pull` y `$push` modifican el arreglo sin reemplazarlo.
+- `{ campo: null }` devuelve los documentos donde el campo es nulo o no existe.
+- `upsert` inserta cuando el filtro no encuentra nada, y el filtro aporta sus campos al documento nuevo.
+- `$unwind` convierte cada elemento de un arreglo en un documento para poder contarlo o agruparlo, y `$group` con `_id: null` junta todo en un solo grupo.
+- `$bucket` agrupa por rangos, `$toInt` y `$year` transforman tipos y fechas dentro de la pipeline, y `$lookup` une dos colecciones.
+- Los operadores como `$size` fallan con campos ausentes, así que hay que protegerlos con `$ifNull`.

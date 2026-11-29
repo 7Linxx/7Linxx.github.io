@@ -1,0 +1,278 @@
+---
+title: "Modelado con patrones de diseño - Modelo Rappi"
+author: "Luna Calderón, Juan Felipe Lozada"
+description: "Modelado de documentos en MongoDB para una plataforma de domicilios tipo Rappi (Parte D del taller MQL): diagrama de cinco colecciones, documentos JSON de ejemplo, decisiones entre embeber y referenciar, patrones Computed, Subset, Attribute y Extended Reference con lo que pasaría sin ellos, índices y dos consultas de negocio."
+tags: ["bases2", "NoSQL", "MongoDB", "Modelado", "Patrones de diseño"]
+publishDate: 2026-11-28
+---
+
+## Introducción
+
+La Parte D del taller MQL de Bases de Datos 2 pedía modelar un caso real con los **patrones de diseño** de MongoDB. En un modelo de documentos no hay un diseño único: se decide qué se embebe y qué se referencia según cómo se lean y se escriban los datos, y los patrones son soluciones conocidas a problemas que se repiten (documentos muy grandes, cálculos costosos, atributos variables, entre otros). Con Juan Felipe desarrollamos el **Caso 1, la plataforma de domicilios tipo Rappi**, que era el obligatorio.
+
+## Enunciado
+
+Se manejan restaurantes, menús, clientes, repartidores y pedidos, con estos requisitos:
+
+- Un pedido debe conservar el **precio y el nombre del plato al momento de la compra**, aunque el restaurante cambie el menú después.
+- La pantalla del restaurante muestra su **calificación promedio** y las **10 reseñas más recientes**, y algunos restaurantes tienen más de 50.000 reseñas.
+- Los productos tienen **atributos variables** (tamaño, adiciones, nivel de picante, apto vegano).
+- Preguntas de negocio: (a) los pedidos de un cliente en el último mes con el total pagado y (b) el top 5 de restaurantes mejor calificados de una ciudad.
+- Patrones esperados: Extended Reference, Subset, Computed y Attribute.
+
+Por cada caso se debía entregar el diagrama del modelo, un documento JSON de ejemplo por colección, los patrones aplicados con su justificación, los índices propuestos y las dos consultas MQL, y explicar qué ocurriría si no se aplicara cada patrón.
+
+## Desarrollo
+
+### Diagrama del modelo
+
+El modelo tiene cinco colecciones: **Restaurante**, **Cliente**, **Repartidor**, **Pedido** y **Reseña**. El menú, con los atributos de cada producto y las reseñas recientes, va embebido dentro del restaurante; los ítems van embebidos dentro del pedido; y las relaciones entre colecciones (el pedido con el cliente, el restaurante y el repartidor, y la reseña con el restaurante y el cliente) se hacen por referencias de `_id`.
+
+<embed src="/posts/ModeloRappi.pdf" type="application/pdf" width="100%" height="600px" />
+
+### Documentos JSON de ejemplo
+
+Un documento de ejemplo por colección. El restaurante trae el menú embebido (con atributos como pares clave y valor), la calificación ya calculada y sus reseñas recientes:
+
+```json
+{
+  "_id": "64b000000000000000000001",
+  "nombre": "Burger House",
+  "ciudad": "Bogota",
+  "direccion": "Calle 100 #15-20",
+  "estaActivo": true,
+  "menu": [
+    {
+      "_id": "PROD001",
+      "nombre": "Hamburguesa clasica",
+      "precio": 25000,
+      "disponible": true,
+      "atributos": [
+        { "clave": "tamano", "valor": "Grande" },
+        { "clave": "picante", "valor": "Bajo" },
+        { "clave": "vegano", "valor": "false" },
+        { "clave": "adiciones", "valor": "Queso y tocineta" }
+      ]
+    }
+  ],
+  "calificacionPromedio": 4.7,
+  "cantidadResenias": 52000,
+  "resenasRecientes": [
+    {
+      "_id": "64b000000000000000000101",
+      "nombreCliente": "Carlos Ramirez",
+      "calificacion": 5,
+      "comentario": "Excelente comida y servicio",
+      "fechaPublicacion": "2026-11-04T15:00:00Z"
+    }
+  ]
+}
+```
+
+El cliente y el repartidor son documentos simples:
+
+```json
+{
+  "_id": "64b000000000000000000002",
+  "nombre": "Carlos Ramirez",
+  "correo": "carlos@gmail.com",
+  "telefono": "3001234567"
+}
+```
+
+```json
+{
+  "_id": "64b000000000000000000003",
+  "nombre": "Andres Lopez",
+  "correo": "andres@gmail.com",
+  "telefono": "3101234567",
+  "vehiculo": "Motocicleta"
+}
+```
+
+El pedido referencia al cliente, al restaurante y al repartidor, y cada ítem copia el nombre y el precio del producto en el momento de la compra:
+
+```json
+{
+  "_id": "64b000000000000000000004",
+  "cliente_id": "64b000000000000000000002",
+  "restaurante_id": "64b000000000000000000001",
+  "repartidor_id": "64b000000000000000000003",
+  "items": [
+    {
+      "menuItemId": "PROD001",
+      "nombre": "Hamburguesa clasica",
+      "precioUnitario": 25000,
+      "cantidad": 2,
+      "subtotal": 50000
+    }
+  ],
+  "pagoTotal": 55000,
+  "fechaCreacion": "2026-11-04T14:30:00Z"
+}
+```
+
+La reseña completa vive en su propia colección:
+
+```json
+{
+  "_id": "64b000000000000000000101",
+  "restaurante_id": "64b000000000000000000001",
+  "cliente_id": "64b000000000000000000002",
+  "calificacion": 5,
+  "comentario": "Excelente comida y servicio",
+  "fechaCreacion": "2026-11-04T15:00:00Z"
+}
+```
+
+### Embeber o referenciar
+
+- **El menú va embebido en el restaurante:** siempre se consulta junto con él y su tamaño es acotado (un restaurante tiene decenas o cientos de platos, no millones), así que una sola lectura trae todo lo que muestra la pantalla.
+- **Los ítems van embebidos en el pedido:** solo tienen sentido dentro de ese pedido y siempre se leen con él.
+- **Las reseñas van referenciadas en su propia colección:** crecen sin límite (más de 50.000 en algunos restaurantes), y embeberlas todas haría el documento del restaurante enorme.
+- **Los pedidos referencian al cliente, al restaurante y al repartidor:** son entidades con vida propia que se consultan por separado, y un cliente o un restaurante acumulan muchos pedidos con el tiempo.
+
+### Patrones aplicados
+
+**Computed.** `calificacionPromedio` y `cantidadResenias` se guardan ya calculados en el restaurante, para no calcularlos cada vez que se pide la pantalla. Es un patrón útil cuando un dato se lee con mucha más frecuencia de la que se escribe. *Sin el patrón:* cada visita a la pantalla de un restaurante tendría que recorrer sus reseñas (más de 50.000 en algunos casos) y promediarlas, lo que sería lento y costoso.
+
+**Subset.** El restaurante guarda solo sus reseñas más recientes (`resenasRecientes`) y el resto queda en la colección Reseña. Es lo que necesita la pantalla, que muestra 10, y mantiene pequeño el documento. *Sin el patrón:* o se embeben las más de 50.000 reseñas, con un documento enorme que se acerca al límite de 16 MB y que se carga completo aunque se muestren 10, o se consultan siempre en otra colección aunque casi siempre se necesiten las mismas.
+
+**Attribute.** Los atributos variables de cada producto se guardan como una lista de pares `clave` y `valor` dentro del menú. Así un plato puede tener tamaño y picante y otro solo apto vegano, sin campos distintos por producto. *Sin el patrón:* habría un campo por cada atributo posible, la mayoría vacíos o ausentes, y para buscar por cualquiera haría falta un índice por cada campo, mientras que con pares clave y valor basta un solo índice sobre el arreglo.
+
+**Extended Reference.** El pedido copia del menú solo los campos que necesita (`menuItemId`, `nombre` y `precioUnitario`) y no todo el producto. *Sin el patrón:* el pedido guardaría únicamente el identificador del producto y habría que hacer un `$lookup` con el menú cada vez que se muestra, y si el restaurante cambiara el precio o el nombre, los pedidos antiguos mostrarían los datos nuevos y se perdería lo que realmente se pagó, que es justo lo que pedía el enunciado.
+
+### Índices propuestos
+
+- **Pedido (`cliente_id`, `fechaCreacion`):** buscar los pedidos de un cliente y ordenarlos por fecha; sirve a la pregunta (a).
+- **Pedido (`restaurante_id`, `fechaCreacion`):** buscar los pedidos que recibe un restaurante y ordenarlos por fecha.
+- **Restaurante (`ciudad`, `calificacionPromedio`):** consultar y ordenar los restaurantes por ciudad y calificación; sirve a la pregunta (b).
+- **Reseña (`restaurante_id`, `fechaCreacion`):** recuperar las reseñas de un restaurante, de las más recientes a las más antiguas.
+
+```javascript
+db.Pedido.createIndex({ cliente_id: 1, fechaCreacion: -1 });
+db.Pedido.createIndex({ restaurante_id: 1, fechaCreacion: -1 });
+db.Restaurante.createIndex({ ciudad: 1, calificacionPromedio: -1 });
+db.Resena.createIndex({ restaurante_id: 1, fechaCreacion: -1 });
+```
+
+### Consultas MQL
+
+**(a) Pedidos de un cliente en el último mes con el total pagado.** Se calcula el rango de fechas de los últimos 30 días y se buscan los pedidos del cliente en ese rango, mostrando el restaurante, los ítems, el total y la fecha, del más reciente al más antiguo. El índice de `cliente_id` y `fechaCreacion` permite resolverla sin recorrer la colección.
+
+```javascript
+const fechaActual = new Date();
+
+const fechaInicio = new Date();
+fechaInicio.setDate(fechaInicio.getDate() - 30);
+
+db.Pedido.find(
+    {
+        cliente_id: ObjectId("64b000000000000000000002"),
+        fechaCreacion: {
+            $gte: fechaInicio,
+            $lte: fechaActual
+        }
+    },
+    {
+        _id: 1,
+        restaurante_id: 1,
+        items: 1,
+        pagoTotal: 1,
+        fechaCreacion: 1
+    }
+).sort({
+    fechaCreacion: -1
+});
+```
+
+**(b) Top 5 de restaurantes mejor calificados de una ciudad.** Gracias al patrón Computed la calificación ya está guardada en el restaurante, así que no hace falta agrupar ni leer reseñas: basta filtrar por ciudad, ordenar y limitar a cinco. Se excluyen los restaurantes inactivos y los que no tienen reseñas, y se desempata por la cantidad de reseñas.
+
+```javascript
+db.Restaurante.find(
+    {
+        ciudad: "Bogota",
+        estaActivo: true,
+        cantidadResenias: { $gt: 0 }
+    },
+    {
+        _id: 1,
+        nombre: 1,
+        ciudad: 1,
+        direccion: 1,
+        calificacionPromedio: 1,
+        cantidadResenias: 1
+    }
+).sort({
+    calificacionPromedio: -1,
+    cantidadResenias: -1
+}).limit(5);
+```
+
+### Cómo se mantienen los patrones Computed y Subset
+
+Los patrones Computed y Subset tienen un costo: cuando llega una reseña nueva hay que actualizar el restaurante. Una forma es guardar la reseña en su colección y, en una sola actualización con pipeline, recalcular el promedio con el número de reseñas anterior, sumar una a la cantidad y dejar las 10 más recientes:
+
+```javascript
+// 1. Guardar la reseña completa
+db.Resena.insertOne({
+    restaurante_id: ObjectId("64b000000000000000000001"),
+    cliente_id: ObjectId("64b000000000000000000002"),
+    calificacion: 5,
+    comentario: "Excelente comida y servicio",
+    fechaCreacion: new Date()
+});
+
+// 2. Actualizar el restaurante: promedio, cantidad y las 10 reseñas más recientes
+db.Restaurante.updateOne(
+    { _id: ObjectId("64b000000000000000000001") },
+    [
+        { $set: {
+            calificacionPromedio: {
+                $divide: [
+                    { $add: [{ $multiply: ["$calificacionPromedio", "$cantidadResenias"] }, 5] },
+                    { $add: ["$cantidadResenias", 1] }
+                ]
+            },
+            resenasRecientes: {
+                $slice: [
+                    { $concatArrays: [
+                        [{ nombreCliente: "Carlos Ramirez", calificacion: 5,
+                           comentario: "Excelente comida y servicio", fechaPublicacion: new Date() }],
+                        "$resenasRecientes"
+                    ] },
+                    10
+                ]
+            },
+            cantidadResenias: { $add: ["$cantidadResenias", 1] }
+        } }
+    ]
+);
+```
+
+### Detalles que se pueden mejorar
+
+Al revisar el modelo quedaron algunos puntos para unificar:
+
+- **Tipos de los identificadores y las fechas:** en los JSON de ejemplo los `_id` y las fechas aparecen como texto, pero las consultas usan `ObjectId` y `Date`; en la base real deben guardarse con esos tipos, porque una búsqueda con `ObjectId` no encuentra un `_id` guardado como texto.
+- **Nombres de campos:** la fecha de la reseña es `fechaPublicacion` dentro del restaurante y `fechaCreacion` en la colección Reseña, y los nombres con eñe del diagrama (`reseñasRecientes`) no coinciden con los del JSON (`resenasRecientes`); conviene usar siempre los segundos.
+- **El total del pedido:** la suma de los subtotales es 50.000 y el `pagoTotal` es 55.000, así que hay un costo adicional (por ejemplo el domicilio) que no tiene un campo propio.
+- **Índice para la pregunta (b):** como la consulta filtra por `ciudad` y `estaActivo` y ordena por dos campos, un índice sobre `ciudad`, `estaActivo`, `calificacionPromedio` y `cantidadResenias` la cubriría mejor que el de dos campos propuesto.
+
+## Resultado
+
+El resultado es el modelo de cinco colecciones con su diagrama, un documento JSON de ejemplo por colección, los cuatro patrones esperados (Computed, Subset, Attribute y Extended Reference) con su justificación y lo que ocurriría sin ellos, cuatro índices y las dos consultas de negocio.
+
+## Conclusiones
+
+Lo que más nos enseñó este caso es que modelar en MongoDB es decidir según las lecturas: el restaurante guarda de más (menú, promedio, reseñas recientes) porque es lo que se lee constantemente, y el costo se paga en las escrituras, que son menos frecuentes y deben mantener esos datos al día. También entendimos por qué el pedido copia el precio y el nombre del plato en lugar de solo referenciarlos: un pedido es un registro histórico y no debe cambiar cuando cambia el menú.
+
+## Lo que aprendimos
+
+- En un modelo de documentos se embebe lo que se lee junto y es acotado (el menú en el restaurante, los ítems en el pedido) y se referencia lo que crece sin límite o tiene vida propia (reseñas, pedidos, clientes, repartidores).
+- **Computed** guarda valores ya calculados, como el promedio, cuando se leen mucho más de lo que se escriben.
+- **Subset** guarda solo los N elementos más recientes o más usados y deja el resto en otra colección, para evitar documentos gigantes y el límite de 16 MB.
+- **Attribute** convierte atributos variables en pares clave y valor, para no tener un campo por cada atributo posible y poder indexarlos con un solo índice.
+- **Extended Reference** copia en un documento los pocos campos que necesita de otro, evitando un `$lookup` y conservando el valor que tenía en el momento de la compra.
+- Los índices se diseñan a partir de las preguntas de negocio: cliente y fecha para los pedidos, ciudad y calificación para los restaurantes.
+- Cada patrón ahorra lecturas a cambio de más trabajo al escribir, así que hay que mantenerlo actualizado, como al llegar una reseña nueva.
