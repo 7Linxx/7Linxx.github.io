@@ -1,0 +1,315 @@
+---
+title: "Laboratorio MongoDB - Proyecciones, ordenamiento y paginación"
+author: "Luna Calderón"
+description: "Laboratorio de Bases de Datos 2 sobre sample_mflix en MongoDB Atlas: proyección de campos, subdocumentos y arreglos, reglas de ordenamiento con tipos mezclados, paginación con skip y limit, paginación basada en cursor, proyección con índices y el orden de las etapas en una pipeline."
+tags: ["bases2", "NoSQL", "MongoDB", "MQL", "Laboratorio"]
+publishDate: 2026-11-28
+---
+
+## Introducción
+
+En este laboratorio quise entender a fondo tres herramientas de `find` que usé en todos los talleres: la **proyección** (qué campos devuelve una consulta), el **ordenamiento** (en qué orden) y la **paginación** (cuántos documentos y desde dónde). La idea fue provocar los errores y los resultados raros a propósito, leer qué pasaba y corregirlo, hasta tener claro por qué funciona cada cosa. Trabajé sobre la base `sample_mflix` de MongoDB Atlas desde VS Code, y para las reglas de ordenamiento creé una colección pequeña propia, `lab_orden`, donde el resultado se puede predecir a mano.
+
+## Enunciado
+
+Responder con pruebas las siguientes preguntas:
+
+- ¿Qué pasa si mezclo campos incluidos y excluidos en una proyección, y cómo se proyectan subdocumentos y arreglos?
+- ¿Cómo ordena MongoDB cuando los valores son de tipos distintos, hay campos vacíos o mayúsculas y tildes?
+- ¿Por qué una paginación con `skip` y `limit` puede repetir o saltarse documentos, y por qué se vuelve lenta?
+- ¿Cómo se pagina con un cursor y qué cambia cuando el orden no es por `_id`?
+- ¿Cómo se relacionan la proyección y los índices, y en una pipeline importa el orden de `$sort` y `$limit`?
+
+## Desarrollo
+
+### Paso 0: preparación
+
+Primero miré un documento completo de `movies` para conocer los campos con los que iba a trabajar (`title`, `year`, `cast`, `genres`, `imdb.rating`) y cuántos documentos hay. Después creé la colección `lab_orden` con valores pensados a propósito: un precio de tipo número, uno nulo, uno ausente y uno guardado como texto, y nombres con mayúsculas y tildes.
+
+```javascript
+use("sample_mflix");
+
+db.movies.countDocuments();
+db.movies.findOne();
+
+db.lab_orden.drop();
+db.lab_orden.insertMany([
+  { _id: 1, producto: "banana",  precio: 30 },
+  { _id: 2, producto: "Apple",   precio: 10 },
+  { _id: 3, producto: "cereza" },                 // sin campo precio
+  { _id: 4, producto: "Árbol",   precio: null },
+  { _id: 5, producto: "apple",   precio: "20" },  // el precio guardado como texto
+  { _id: 6, producto: "durazno", precio: 25 }
+]);
+```
+
+### Paso 1: proyección básica y el `_id`
+
+Con `find(filtro, proyección)`, `1` incluye un campo y `0` lo excluye. Vi que el `_id` aparece siempre, aunque no lo pida, y que para quitarlo hay que escribir `_id: 0`.
+
+```javascript
+use("sample_mflix");
+
+db.movies.find({ year: 2015 }, { title: 1, year: 1 }).limit(3);            // el _id sale igual
+db.movies.find({ year: 2015 }, { title: 1, year: 1, _id: 0 }).limit(3);    // sin _id
+```
+
+### Paso 2: [ERROR PROVOCADO] mezclar inclusiones y exclusiones
+
+Probé incluir `title` y excluir `plot` en la misma proyección. MongoDB lo rechaza con un error parecido a `Cannot do exclusion on field plot in inclusion projection`: o se hace una lista positiva (solo lo que quiero) o una negativa (todo menos lo que no quiero). La única excepción es el `_id`, que sí se puede excluir dentro de una lista positiva.
+
+```javascript
+use("sample_mflix");
+
+// Error: se mezclan una inclusión (title) y una exclusión (plot)
+db.movies.find({ year: 2015 }, { title: 1, plot: 0 });
+
+// Corrección 1: lista positiva
+db.movies.find({ year: 2015 }, { title: 1, _id: 0 }).limit(3);
+
+// Corrección 2: lista negativa
+db.movies.find({ year: 2015 }, { plot: 0, fullplot: 0 }).limit(3);
+```
+
+### Paso 3: proyección de campos anidados
+
+Los campos de un subdocumento se proyectan con la notación de punto entre comillas. Al proyectar `imdb.rating` el resultado sigue anidado (`imdb: { rating: ... }`), y también se puede excluir un campo anidado en una lista negativa.
+
+```javascript
+use("sample_mflix");
+
+db.movies.find({ year: 2015 }, { title: 1, "imdb.rating": 1, _id: 0 }).limit(3);
+
+// Todo menos un campo anidado
+db.movies.find({ year: 2015 }, { "imdb.votes": 0, plot: 0, fullplot: 0 }).limit(1);
+```
+
+### Paso 4: proyección de arreglos con `$slice` y `$`
+
+Para no traer arreglos enormes, `$slice` limita cuántos elementos se devuelven: un número positivo toma los primeros, uno negativo los últimos, y `[saltar, tomar]` toma un tramo. Observé que si uso `$slice` solo, el resto de los campos también se devuelven; para ver únicamente el título y el reparto recortado lo combino con una inclusión. El operador posicional `"cast.$"` devuelve solo el primer elemento que coincide con el filtro, y para usarlo el filtro debe nombrar el arreglo.
+
+```javascript
+use("sample_mflix");
+
+db.movies.find({ year: 2015 }, { title: 1, cast: { $slice: 3 } }).limit(3);        // los 3 primeros
+db.movies.find({ year: 2015 }, { title: 1, cast: { $slice: -2 } }).limit(3);       // los 2 últimos
+db.movies.find({ year: 2015 }, { title: 1, cast: { $slice: [1, 2] } }).limit(3);   // saltar 1, tomar 2
+
+// $slice solo: se devuelve todo el documento con cast recortado
+db.movies.find({ year: 2015 }, { cast: { $slice: 3 } }).limit(1);
+
+// Operador posicional: solo el elemento que coincidió con el filtro
+db.movies.find({ cast: "Tom Hanks" }, { title: 1, "cast.$": 1, _id: 0 }).limit(3);
+```
+
+### Paso 5: ordenar y la trampa de los valores vacíos
+
+`sort` usa `1` para ascendente y `-1` para descendente, y acepta varios campos: el segundo solo desempata al primero. Probé ordenar por `imdb.rating` de mayor a menor sin filtrar y los primeros resultados salieron raros: algunas películas guardan `imdb.rating` como texto vacío (`""`), y como en el orden de MongoDB el texto va después de los números, en un orden descendente aparecen primero. Lo corregí filtrando solo los valores numéricos con `$type`, igual que en el taller.
+
+```javascript
+use("sample_mflix");
+
+// Orden simple y multi-campo
+db.movies.find({ year: 2015 }, { title: 1, year: 1, _id: 0 }).sort({ title: 1 }).limit(5);
+db.movies.find({ year: { $gte: 2014 } }, { title: 1, year: 1, _id: 0 })
+         .sort({ year: -1, title: 1 }).limit(5);
+
+// Problema: los "" salen primero en un orden descendente
+db.movies.find({ year: 2015 }, { title: 1, "imdb.rating": 1, _id: 0 })
+         .sort({ "imdb.rating": -1 }).limit(5);
+
+// Corrección: solo valores numéricos
+db.movies.find({ year: 2015, "imdb.rating": { $type: "number" } }, { title: 1, "imdb.rating": 1, _id: 0 })
+         .sort({ "imdb.rating": -1 }).limit(5);
+```
+
+### Paso 6: reglas del orden con tipos mezclados, mayúsculas y tildes
+
+Para entender las reglas sin depender de los datos de `movies`, ordené la colección `lab_orden`. Ordenando por `precio` de forma ascendente, los documentos sin el campo y con valor nulo salen primero (3 y 4), después los números (10, 25, 30) y al final el texto `"20"` (documento 5), aunque 20 sea menor que 25: MongoDB ordena primero por tipo y después por valor. En orden descendente se invierte. Con el texto, la comparación es por bytes, así que las mayúsculas van antes que las minúsculas y las letras con tilde al final (`Apple`, `apple`, `banana`, `cereza`, `Árbol`). Para ordenar como en un diccionario usé `collation`, que ignora mayúsculas (`strength: 2`) y deja `Árbol` junto a las demás palabras con `a`.
+
+```javascript
+use("sample_mflix");
+
+// Tipos mezclados: ausente y null, luego números, y al final el texto "20"
+db.lab_orden.find({}, { producto: 1, precio: 1 }).sort({ precio: 1 });
+db.lab_orden.find({}, { producto: 1, precio: 1 }).sort({ precio: -1 });
+
+// Texto: orden por bytes (mayúsculas antes que minúsculas, tildes al final)
+db.lab_orden.find({}, { producto: 1, _id: 0 }).sort({ producto: 1 });
+
+// Orden de diccionario con collation (sin distinguir mayúsculas)
+db.lab_orden.find({}, { producto: 1, _id: 0 })
+            .sort({ producto: 1 })
+            .collation({ locale: "es", strength: 2 });
+```
+
+### Paso 7: `limit`, `skip` y el orden de los modificadores
+
+`limit(n)` restringe cuántos documentos se devuelven y `skip(n)` cuántos se saltan antes de empezar. Pensé que escribir `limit` antes de `sort` tomaba tres documentos cualquiera y luego los ordenaba, pero MongoDB aplica siempre el orden primero, después `skip` y al final `limit`, sin importar cómo los escriba encadenados. También comprobé que el conteo total se obtiene aparte con `countDocuments`, porque `limit` solo restringe lo que se muestra.
+
+```javascript
+use("sample_mflix");
+
+const filtro = { year: 2015, "imdb.rating": { $type: "number" } };
+const proy   = { title: 1, "imdb.rating": 1 };
+const orden  = { "imdb.rating": -1, _id: 1 };
+
+// El resultado es el mismo escribiendo limit antes o después de sort
+db.movies.find(filtro, proy).limit(3).sort(orden);
+db.movies.find(filtro, proy).sort(orden).limit(3);
+
+// limit no cambia el total que cumple el filtro
+db.movies.countDocuments(filtro);
+```
+
+### Paso 8: paginación con `skip` y el problema de los empates
+
+La página `n` con tamaño `t` se obtiene con `skip((n - 1) * t)` y `limit(t)`, y el total de páginas con el conteo dividido entre el tamaño, redondeado hacia arriba. Armé una función para pedir cualquier página. El problema apareció al pensar en los empates: muchas películas tienen el mismo rating, y si ordeno solo por ese campo, MongoDB no garantiza en qué orden quedan las empatadas, así que entre una página y otra una película podría repetirse o saltarse. Lo corregí agregando `_id` como segundo criterio de orden, que es único y deja el orden siempre igual.
+
+```javascript
+use("sample_mflix");
+
+const filtro = { year: 2015, "imdb.rating": { $type: "number" } };
+const proy   = { title: 1, "imdb.rating": 1 };
+
+function pagina(n, tam, orden) {
+  return db.movies.find(filtro, proy).sort(orden).skip((n - 1) * tam).limit(tam).toArray();
+}
+
+const total   = db.movies.countDocuments(filtro);
+const paginas = Math.ceil(total / 10);
+print("Total: " + total + " películas, " + paginas + " páginas de 10");
+
+// Orden con empates: el resultado entre páginas no está garantizado
+pagina(1, 10, { "imdb.rating": -1 }).forEach(m => print(m.title + " - " + m.imdb.rating));
+pagina(2, 10, { "imdb.rating": -1 }).forEach(m => print(m.title + " - " + m.imdb.rating));
+
+// Corrección: _id como desempate para que el orden sea siempre el mismo
+const ordenFijo = { "imdb.rating": -1, _id: 1 };
+pagina(1, 10, ordenFijo).forEach(m => print(m.title + " - " + m.imdb.rating));
+pagina(2, 10, ordenFijo).forEach(m => print(m.title + " - " + m.imdb.rating));
+```
+
+### Paso 9: `skip` es lento con desplazamientos grandes y la paginación por cursor
+
+`skip(n)` recorre internamente los `n` documentos que salta, así que entre más lejos está la página, más trabajo hace. Lo comprobé con `explain("executionStats")` y `totalDocsExamined`: con `skip(20000)` examina del orden de veinte mil documentos para devolver diez. La alternativa es la **paginación por cursor**: guardar el `_id` del último documento de la página y pedir los que vienen después con `$gt`, lo que examina solo los de la página.
+
+```javascript
+use("sample_mflix");
+
+// skip grande: examina todos los que salta
+db.movies.find().sort({ _id: 1 }).skip(20000).limit(10)
+  .explain("executionStats").executionStats.totalDocsExamined;
+
+// Paginación por cursor con el _id del último documento
+const idRef = db.movies.find({}, { _id: 1 }).sort({ _id: 1 }).skip(20000).limit(1).toArray()[0]._id;
+db.movies.find({ _id: { $gt: idRef } }).sort({ _id: 1 }).limit(10)
+  .explain("executionStats").executionStats.totalDocsExamined;
+
+// Páginas consecutivas
+const pag1 = db.movies.find({}, { title: 1 }).sort({ _id: 1 }).limit(10).toArray();
+const ultimoId = pag1[pag1.length - 1]._id;
+const pag2 = db.movies.find({ _id: { $gt: ultimoId } }, { title: 1 }).sort({ _id: 1 }).limit(10).toArray();
+```
+
+### Paso 10: paginación por cursor cuando el orden no es por `_id`
+
+Cuando ordeno por rating, filtrar solo por `_id` ya no sirve. La condición para la página siguiente tiene que respetar el orden compuesto: películas con un rating menor al del último, o con el mismo rating pero un `_id` mayor (el desempate). Escribí esa condición con `$or` dentro de un `$and` junto al filtro original.
+
+```javascript
+use("sample_mflix");
+
+const filtro = { year: 2015, "imdb.rating": { $type: "number" } };
+const proy   = { title: 1, "imdb.rating": 1 };
+const orden  = { "imdb.rating": -1, _id: 1 };
+
+const pag1 = db.movies.find(filtro, proy).sort(orden).limit(10).toArray();
+const ult  = pag1[pag1.length - 1];
+
+const pag2 = db.movies.find({
+  $and: [
+    filtro,
+    { $or: [
+        { "imdb.rating": { $lt: ult.imdb.rating } },
+        { "imdb.rating": ult.imdb.rating, _id: { $gt: ult._id } }
+    ] }
+  ]
+}, proy).sort(orden).limit(10).toArray();
+
+pag2.forEach(m => print(m.title + " - " + m.imdb.rating));
+```
+
+### Paso 11: proyección e índices (consulta cubierta)
+
+Si todos los campos que pido en el filtro, la proyección y el orden están en un índice, y además excluyo el `_id`, MongoDB responde solo con el índice sin leer los documentos (una **consulta cubierta**). Lo comprobé creando un índice sobre `year` y `title` y mirando `totalDocsExamined` y la etapa del plan: con `_id: 0` no examina documentos y con el `_id` incluido sí tiene que leerlos. Esto también evita que el orden se haga en memoria: en el taller la etapa `SORT` aparecía con un `memLimit` de 33.554.432 bytes (32 MB), porque sin un índice adecuado el orden se hace en memoria. Al terminar eliminé el índice.
+
+```javascript
+use("sample_mflix");
+
+db.movies.createIndex({ year: 1, title: 1 });
+
+// Cubierta: filtro, proyección y orden usan solo campos del índice y _id: 0
+db.movies.find({ year: 2015 }, { title: 1, year: 1, _id: 0 })
+  .sort({ title: 1 }).limit(5)
+  .explain("executionStats");
+
+// No cubierta: el _id no está en el índice, así que hay que leer los documentos
+db.movies.find({ year: 2015 }, { title: 1, year: 1 })
+  .sort({ title: 1 }).limit(5)
+  .explain("executionStats");
+
+db.movies.dropIndex("year_1_title_1");
+```
+
+### Paso 12: el orden de las etapas en una pipeline
+
+En un `find`, `sort`, `skip` y `limit` se aplican siempre en el mismo orden sin importar cómo los escriba, pero en `aggregate` cada etapa se ejecuta en el orden en que la escribo. Si pongo `$limit` antes de `$sort`, primero se toman tres documentos cualquiera y solo esos se ordenan; si pongo `$sort` antes, se ordenan todos y se toman los tres mejores.
+
+```javascript
+use("sample_mflix");
+
+// $sort y luego $limit: los 3 mejores de 2015
+db.movies.aggregate([
+  { $match: { year: 2015, "imdb.rating": { $type: "number" } } },
+  { $sort: { "imdb.rating": -1, _id: 1 } },
+  { $limit: 3 },
+  { $project: { _id: 0, title: 1, "imdb.rating": 1 } }
+]);
+
+// $limit y luego $sort: ordena solo 3 películas cualquiera
+db.movies.aggregate([
+  { $match: { year: 2015, "imdb.rating": { $type: "number" } } },
+  { $limit: 3 },
+  { $sort: { "imdb.rating": -1, _id: 1 } },
+  { $project: { _id: 0, title: 1, "imdb.rating": 1 } }
+]);
+```
+
+### Limpieza
+
+```javascript
+use("sample_mflix");
+db.lab_orden.drop();
+```
+
+## Resultado
+
+El resultado del laboratorio es una serie de pruebas sobre `sample_mflix` y sobre una colección pequeña propia que muestran cómo se comportan la proyección, el ordenamiento y la paginación, con tres problemas provocados y corregidos:
+
+- **Mezclar inclusiones y exclusiones** en una proyección, que se corrige con una lista positiva o una negativa.
+- **Los valores vacíos en el orden:** los `""` de `imdb.rating` salen primero en un orden descendente, y se corrige filtrando con `$type`.
+- **La paginación inestable y lenta:** los empates se corrigen con `_id` como desempate, y el `skip` grande se reemplaza por una paginación por cursor.
+
+## Conclusiones
+
+Lo que más me sorprendió fue que ordenar no es solo `1` o `-1`: MongoDB ordena primero por tipo de dato y después por valor, y por eso un rating vacío o un precio guardado como texto cambian el resultado sin dar ningún error. También entendí por qué los talleres filtraban con `$type` antes de calcular promedios o de ordenar. Y la paginación, que parecía lo más simple, tiene dos trampas: el orden tiene que ser único para que las páginas no se repitan, y `skip` deja de ser buena idea cuando la colección es grande.
+
+## Lo que aprendí
+
+- La proyección usa `1` para incluir y `0` para excluir; no se pueden mezclar, salvo para excluir el `_id`, que aparece siempre si no se pide lo contrario.
+- Los campos anidados se proyectan con la notación de punto, `$slice` recorta arreglos y `"campo.$"` devuelve el primer elemento que coincide con el filtro.
+- MongoDB ordena primero por tipo (ausente y nulo, números, texto) y luego por valor; el texto se compara por bytes, así que las mayúsculas van antes que las minúsculas y las tildes al final, y `collation` permite ordenar como en un diccionario.
+- En un `find`, `sort`, `skip` y `limit` siempre se aplican en ese orden; en un `aggregate`, el orden de las etapas sí importa.
+- Para paginar de forma estable el orden debe incluir un campo único como el `_id`.
+- `skip` es lento con desplazamientos grandes; la paginación por cursor filtra por el último valor visto y examina solo los documentos de la página.
+- Si el filtro, la proyección y el orden usan solo campos de un índice y se excluye el `_id`, la consulta se resuelve solo con el índice.
